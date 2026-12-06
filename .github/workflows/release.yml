@@ -27,6 +27,11 @@ jobs:
         with:
           workspaces: "desktop_rust -> desktop_rust/target"
 
+      - name: Run Clippy & Tests
+        run: |
+          cargo clippy --manifest-path desktop_rust/Cargo.toml --all-targets -- -D warnings
+          cargo test --manifest-path desktop_rust/Cargo.toml
+
       - name: Build Release Executable
         run: cargo build --manifest-path desktop_rust/Cargo.toml --release
 

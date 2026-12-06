@@ -132,16 +132,49 @@ pub fn spawn_size_calculator(apps: &[InstalledApp], tx: std::sync::mpsc::Sender<
     }
 
     std::thread::spawn(move || {
-        for (id, loc) in targets {
-            let p = std::path::Path::new(&loc);
-            let dir = if p.is_file() { p.parent().unwrap_or(p) } else { p };
-            if scanner::is_safe_app_dir(dir) {
-                let sz = scanner::get_folder_size(dir);
-                if sz > 0 && tx.send((id, sz)).is_err() {
-                    break;
+        if targets.len() <= 2 {
+            for (id, loc) in targets {
+                let p = std::path::Path::new(&loc);
+                let dir = if p.is_file() { p.parent().unwrap_or(p) } else { p };
+                if scanner::is_safe_app_dir(dir) {
+                    let sz = scanner::get_folder_size(dir);
+                    if sz > 0 && tx.send((id, sz)).is_err() {
+                        break;
+                    }
                 }
             }
+            return;
         }
+
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .clamp(2, 8)
+            .min(targets.len());
+        let next_idx = std::sync::atomic::AtomicUsize::new(0);
+
+        std::thread::scope(|s| {
+            for _ in 0..workers {
+                let tx_ref = &tx;
+                let targets_ref = &targets;
+                let idx_ref = &next_idx;
+                s.spawn(move || loop {
+                    let idx = idx_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if idx >= targets_ref.len() {
+                        break;
+                    }
+                    let (ref id, ref loc) = targets_ref[idx];
+                    let p = std::path::Path::new(loc);
+                    let dir = if p.is_file() { p.parent().unwrap_or(p) } else { p };
+                    if scanner::is_safe_app_dir(dir) {
+                        let sz = scanner::get_folder_size_seq(dir);
+                        if sz > 0 && tx_ref.send((id.clone(), sz)).is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
     });
 }
 
@@ -189,15 +222,73 @@ pub fn slice_through_ascii_ignore_case<'a>(s: &'a str, needle_ascii: &str) -> Op
         .map(|pos| &s[..pos + n_bytes.len()])
 }
 
+/// Fast zero-allocation case-insensitive substring match when `needle_lower` is ASCII.
+/// Falls back to `.to_lowercase().contains(...)` only for non-ASCII search queries.
+#[inline]
+pub fn contains_ignore_case_fast(haystack: &str, needle_lower: &str) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    if needle_lower.is_ascii() {
+        let n_bytes = needle_lower.as_bytes();
+        if haystack.len() < n_bytes.len() {
+            return false;
+        }
+        return haystack
+            .as_bytes()
+            .windows(n_bytes.len())
+            .any(|w| w.eq_ignore_ascii_case(n_bytes));
+    }
+    haystack.to_lowercase().contains(needle_lower)
+}
+
 /// Extracts the executable path prefix (up to `.exe`) from a command or uninstall string.
 pub fn extract_exe_prefix(raw: &str) -> &str {
     let clean = raw.trim().trim_matches('"');
     slice_through_ascii_ignore_case(clean, ".exe").unwrap_or(clean)
 }
 
+/// Escapes special characters for XML text nodes and double-quoted attributes.
+pub fn xml_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Escapes special characters for HTML text nodes and attributes.
+pub fn html_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_xml_and_html_escape() {
+        assert_eq!(xml_escape(r#"A & B <"test">"#), "A &amp; B &lt;&quot;test&quot;&gt;");
+        assert_eq!(html_escape(r#"<script>'x' & "y"</script>"#), "&lt;script&gt;&#39;x&#39; &amp; &quot;y&quot;&lt;/script&gt;");
+    }
 
     #[test]
     fn test_extract_exe_prefix_handles_unicode_and_args() {

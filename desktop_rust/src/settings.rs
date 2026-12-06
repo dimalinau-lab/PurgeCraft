@@ -30,6 +30,14 @@ pub struct AppSettings {
     pub popup_recent: bool,
     pub show_recent_in_toolbar: bool,
     pub wizard_auto_start: String, // "auto", "ask", "never"
+    #[serde(default = "default_true")]
+    pub use_recycle_bin: bool,
+    #[serde(default = "default_true")]
+    pub backup_registry: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 fn default_text_scale() -> f32 {
@@ -63,6 +71,8 @@ impl Default for AppSettings {
             popup_recent: true,
             show_recent_in_toolbar: true,
             wizard_auto_start: "auto".to_string(),
+            use_recycle_bin: true,
+            backup_registry: true,
         }
     }
 }
@@ -89,7 +99,7 @@ pub fn save_settings(settings: &AppSettings) {
     if let Ok(content) = serde_json::to_string_pretty(settings) {
         let _ = std::fs::write(&p, content);
     }
-    apply_explorer_context_menu(settings.explorer_context_menu);
+    apply_explorer_context_menu(settings.explorer_context_menu, &settings.language);
     apply_skip_uac_task(settings.skip_uac_task);
     apply_control_panel_icon(settings.show_in_control_panel);
 }
@@ -132,8 +142,8 @@ pub fn apply_control_panel_icon(enable: bool) {
         if let Ok((key, _)) = hkcu.create_subkey(path) {
             let _ = key.set_value("DisplayName", &"PurgeCraft");
             let _ = key.set_value("DisplayIcon", &format!("\"{}\",0", exe_path));
-            let _ = key.set_value("DisplayVersion", &"3.8.0");
-            let _ = key.set_value("Publisher", &"PurgeCraft Systems");
+            let _ = key.set_value("DisplayVersion", &env!("CARGO_PKG_VERSION"));
+            let _ = key.set_value("Publisher", &"PurgeCraft");
             let _ = key.set_value("UninstallString", &format!("\"{}\" --uninstall", exe_path));
         }
     } else {
@@ -144,11 +154,14 @@ pub fn apply_control_panel_icon(enable: bool) {
     }
 }
 
-pub fn apply_explorer_context_menu(enable: bool) {
+pub fn apply_explorer_context_menu(enable: bool, language: &str) {
     let exe_path = match std::env::current_exe() {
         Ok(p) => p.to_string_lossy().to_string(),
         Err(_) => return,
     };
+    let is_en = language.to_ascii_lowercase().contains("english");
+    let track_label = if is_en { "Install and Trace (PurgeCraft)" } else { "Установить и следить (PurgeCraft)" };
+    let clean_label = if is_en { "Find Leftovers with PurgeCraft" } else { "Найти остатки через PurgeCraft" };
 
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
     let track_targets = [
@@ -160,7 +173,7 @@ pub fn apply_explorer_context_menu(enable: bool) {
         if let Ok((shell_key, _)) = hkcu.create_subkey(parent) {
             if enable {
                 if let Ok((track_key, _)) = shell_key.create_subkey("PurgeCraftTrack") {
-                    let _ = track_key.set_value("", &"Установить и следить (PurgeCraft)");
+                    let _ = track_key.set_value("", &track_label);
                     let _ = track_key.set_value("Icon", &format!("\"{}\",0", exe_path));
                     if let Ok((cmd_key, _)) = track_key.create_subkey("command") {
                         let _ = cmd_key.set_value("", &format!("\"{}\" --track \"%1\"", exe_path));
@@ -181,7 +194,7 @@ pub fn apply_explorer_context_menu(enable: bool) {
         if let Ok((shell_key, _)) = hkcu.create_subkey(parent) {
             if enable {
                 if let Ok((clean_key, _)) = shell_key.create_subkey("PurgeCraftClean") {
-                    let _ = clean_key.set_value("", &"Найти остатки через PurgeCraft");
+                    let _ = clean_key.set_value("", &clean_label);
                     let _ = clean_key.set_value("Icon", &format!("\"{}\",0", exe_path));
                     if let Ok((cmd_key, _)) = clean_key.create_subkey("command") {
                         let _ = cmd_key.set_value("", &format!("\"{}\" --clean-path \"%1\"", exe_path));

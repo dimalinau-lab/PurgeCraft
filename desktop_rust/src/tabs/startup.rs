@@ -1,7 +1,7 @@
 use eframe::egui::{self, Color32, RichText, Vec2};
 use egui_extras::{TableBuilder, Column};
 use crate::app::PurgeCraftApp;
-use crate::scanner::{toggle_startup_item, delete_startup_item, StartupImpact};
+use crate::scanner::{toggle_startup_item, StartupImpact};
 use crate::types::{StartupFilter, jump_to_regedit, truncate_chars};
 
 pub fn render_startup_tab(app: &mut PurgeCraftApp, ui: &mut egui::Ui) {
@@ -193,13 +193,9 @@ pub fn render_startup_tab(app: &mut PurgeCraftApp, ui: &mut egui::Ui) {
             }
 
             if let Some(del_idx) = to_delete {
-                let item = &app.startup_items[del_idx];
-                let name = item.name.clone();
-                if delete_startup_item(item) {
-                    app.startup_items.remove(del_idx);
-                    app.status_msg = format!("{} «{}».", crate::i18n::t(lang, "Запись автозагрузки успешно удалена:", "Startup entry successfully deleted:"), name);
-                } else {
-                    app.status_msg = format!("{} «{}».", crate::i18n::t(lang, "Не удалось удалить запись", "Failed to delete entry"), name);
+                if let Some(item) = app.startup_items.get(del_idx).cloned() {
+                    app.startup_delete_target = Some(item);
+                    app.startup_delete_confirm_open = true;
                 }
             }
         });

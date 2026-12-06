@@ -1,7 +1,27 @@
 use eframe::egui::{self, Color32, RichText, Vec2, Stroke};
 use crate::app::PurgeCraftApp;
-use crate::types::TrackerStep;
-use crate::scanner::{self, take_system_snapshot, diff_system_snapshot, save_traced_apps, pick_file_dialog, TracedApp};
+use crate::types::{TrackerStep, truncate_chars};
+use crate::scanner::{
+    self, take_system_snapshot, diff_system_snapshot, save_traced_apps,
+    pick_file_dialog, generate_traces_xml, scan_win32_apps, InstalledApp, SystemSnapshot, TracedApp,
+};
+
+fn find_new_uninstall_entries(before: &SystemSnapshot) -> Vec<InstalledApp> {
+    scan_win32_apps()
+        .into_iter()
+        .filter(|a| {
+            let leaf = a.registry_path.rsplit('\\').next().unwrap_or("");
+            if leaf.is_empty() {
+                return false;
+            }
+            if a.registry_path.starts_with("HKCU") {
+                !before.uninstall_keys_hkcu.contains(leaf)
+            } else {
+                !before.uninstall_keys_hklm.contains(leaf)
+            }
+        })
+        .collect()
+}
 
 pub fn render_tracker_modal(app: &mut PurgeCraftApp, ctx: &egui::Context) {
     if !app.tracker_modal_open {
@@ -273,26 +293,44 @@ pub fn render_tracker_modal(app: &mut PurgeCraftApp, ctx: &egui::Context) {
                         }
                         let save_btn = egui::Button::new(RichText::new(crate::i18n::t(lang, "Сохранить в базу отслеженных программ", "Save to tracked programs database")).strong().color(Color32::WHITE));
                         if ui.add(save_btn).clicked() {
-                            let now = chrono::Local::now().format("%Y-%m-%d").to_string();
-                            let traced = TracedApp {
-                                id: format!("traced_{}_{}", app.tracker_app_name, app.tracker_traces.len()),
-                                name: app.tracker_app_name.clone(),
-                                install_date: now,
-                                installer_path: app.tracker_installer_path.clone(),
-                                traces: app.tracker_traces.clone(),
-                            };
-                            app.traced_apps.push(traced);
-                            save_traced_apps(&app.traced_apps);
-                            app.status_msg = format!(
-                                "{} «{}» {} ({} {}).",
-                                crate::i18n::t(lang, "Программа", "Program"),
-                                app.tracker_app_name,
-                                crate::i18n::t(lang, "успешно зарегистрирована как отслеженная", "successfully registered as tracked"),
-                                app.tracker_traces.len(),
-                                crate::i18n::t(lang, "следов", "traces")
-                            );
-                            app.tracker_modal_open = false;
-                            app.refresh_data();
+                            let candidates = app
+                                .tracker_snapshot_before
+                                .as_ref()
+                                .map(find_new_uninstall_entries)
+                                .unwrap_or_default();
+
+                            if candidates.len() == 1 {
+                                let entry = &candidates[0];
+                                let now = chrono::Local::now().format("%Y-%m-%d").to_string();
+                                let traced = TracedApp {
+                                    id: entry.id.clone(),
+                                    name: entry.name.clone(),
+                                    install_date: now,
+                                    installer_path: app.tracker_installer_path.clone(),
+                                    traces: app.tracker_traces.clone(),
+                                };
+                                app.traced_apps.retain(|t| t.id != traced.id && !t.name.eq_ignore_ascii_case(&traced.name));
+                                app.traced_apps.push(traced);
+                                save_traced_apps(&app.traced_apps);
+                                app.status_msg = format!(
+                                    "{} «{}» {} ({} {}).",
+                                    crate::i18n::t(lang, "Программа", "Program"),
+                                    entry.name,
+                                    crate::i18n::t(lang, "успешно зарегистрирована как отслеженная", "successfully registered as tracked"),
+                                    app.tracker_traces.len(),
+                                    crate::i18n::t(lang, "следов", "traces")
+                                );
+                                app.tracker_modal_open = false;
+                                app.refresh_data();
+                            } else {
+                                // S15 (multiple new Uninstall entries) or S16 (no Uninstall entry -> custom entry)
+                                app.tracker_post_candidates = candidates;
+                                app.tracker_post_selected_idx = 0;
+                                app.tracker_post_use_custom = app.tracker_post_candidates.is_empty();
+                                app.tracker_post_custom_name = app.tracker_app_name.clone();
+                                app.tracker_modal_open = false;
+                                app.tracker_post_open = true;
+                            }
                         }
                     });
                 }
@@ -312,4 +350,107 @@ pub fn render_tracker_modal(app: &mut PurgeCraftApp, ctx: &egui::Context) {
         app.tracker_child = None;
         app.tracker_step = TrackerStep::SelectInstaller;
     }
+}
+
+pub fn render_traced_manager_modal(app: &mut PurgeCraftApp, ctx: &egui::Context) {
+    if !app.traced_manager_open {
+        return;
+    }
+
+    let lang = app.lang();
+    let is_detached = app.detached_modals.contains("modal_traced_manager");
+    let mut should_close = false;
+    let mut open_xml_for: Option<(String, String)> = None;
+    let mut remove_idx: Option<usize> = None;
+
+    let outcome = super::show_detachable_window(
+        ctx,
+        "modal_traced_manager",
+        crate::i18n::t(lang, "База отслеженных программ", "Traced Programs Database"),
+        Some(crate::i18n::t(lang, "Управление сохраненными следами установок (traced_apps.json)", "Manage saved installation traces (traced_apps.json)")),
+        egui::vec2(680.0, 420.0),
+        egui::vec2(420.0, 260.0),
+        true,
+        is_detached,
+        app.dark_mode,
+        lang,
+        |ui, _active_ctx| {
+            if app.traced_apps.is_empty() {
+                ui.add_space(12.0);
+                ui.label(crate::i18n::t(
+                    lang,
+                    "Нет сохраненных отслеженных установок. Используйте «Установить и следить» на панели инструментов.",
+                    "No traced installations saved yet. Use \"Install and Track\" from the toolbar.",
+                ));
+            } else {
+                let scroll_h = super::fill_scroll_height(ui, 44.0, 120.0);
+                egui::ScrollArea::vertical()
+                    .id_salt("traced_manager_scroll")
+                    .max_height(scroll_h)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        for (idx, item) in app.traced_apps.iter().enumerate() {
+                            ui.group(|ui| {
+                                super::split_row(
+                                    ui,
+                                    |right_ui| {
+                                        if right_ui.button(crate::i18n::t(lang, "Удалить", "Delete")).clicked() {
+                                            remove_idx = Some(idx);
+                                        }
+                                        if right_ui.button(crate::i18n::t(lang, "XML", "XML")).clicked() {
+                                            open_xml_for = Some((
+                                                item.name.clone(),
+                                                generate_traces_xml(&item.name, &item.traces),
+                                            ));
+                                        }
+                                    },
+                                    |left_ui| {
+                                        left_ui.label(RichText::new(&item.name).strong());
+                                        let meta = format!(
+                                            "{}: {} | {}: {} | {}",
+                                            crate::i18n::t(lang, "Дата", "Date"),
+                                            item.install_date,
+                                            crate::i18n::t(lang, "Следов", "Traces"),
+                                            item.traces.len(),
+                                            truncate_chars(&item.installer_path, 48)
+                                        );
+                                        left_ui.label(RichText::new(meta).small().color(Color32::GRAY));
+                                    },
+                                );
+                            });
+                            ui.add_space(4.0);
+                        }
+                    });
+            }
+
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(format!(
+                    "{}: {}",
+                    crate::i18n::t(lang, "Всего записей", "Total entries"),
+                    app.traced_apps.len()
+                )).small());
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button(crate::i18n::t(lang, "Закрыть", "Close")).clicked() {
+                        should_close = true;
+                    }
+                });
+            });
+        },
+    );
+
+    if let Some((title, xml)) = open_xml_for {
+        app.open_xml_viewer(title, xml);
+    }
+    if let Some(idx) = remove_idx {
+        if idx < app.traced_apps.len() {
+            app.traced_apps.remove(idx);
+            save_traced_apps(&app.traced_apps);
+            app.status_msg = crate::i18n::t(lang, "Запись удалена из базы отслеженных программ.", "Entry removed from traced programs database.").to_string();
+        }
+    }
+    if should_close {
+        app.traced_manager_open = false;
+    }
+    super::sync_detachable_state("modal_traced_manager", &mut app.detached_modals, &mut app.traced_manager_open, outcome);
 }

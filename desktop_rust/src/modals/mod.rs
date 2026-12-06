@@ -225,6 +225,7 @@ pub fn render_all_modals(app: &mut PurgeCraftApp, ctx: &egui::Context) {
     dialogs::render_dialogs(app, ctx);
     wizard::render_wizard_modal(app, ctx);
     tracker::render_tracker_modal(app, ctx);
+    tracker::render_traced_manager_modal(app, ctx);
     settings::render_settings_modal(app, ctx);
     tools::render_shader_modal(app, ctx);
     tools::render_path_modal(app, ctx);

@@ -2,7 +2,7 @@ use std::process::Command;
 use eframe::egui::{self, Color32, RichText};
 use crate::app::PurgeCraftApp;
 use crate::types::{WizardPhase, format_size_lang, truncate_chars};
-use crate::scanner::{export_traces_to_xml, spawn_delete_leftovers_stream};
+use crate::scanner::{export_traces_to_xml, generate_traces_xml, spawn_delete_leftovers_stream};
 
 pub fn render_wizard_modal(app: &mut PurgeCraftApp, ctx: &egui::Context) {
     if !app.wizard_open {
@@ -60,6 +60,13 @@ pub fn render_wizard_modal(app: &mut PurgeCraftApp, ctx: &egui::Context) {
 
                     // Action buttons top row
                     ui.horizontal(|ui| {
+                        if ui.button(crate::i18n::t(lang, "Просмотреть XML", "View XML"))
+                            .on_hover_text(crate::i18n::t(lang, "Открыть встроенный просмотрщик XML", "Open built-in XML viewer"))
+                            .clicked()
+                        {
+                            let xml = generate_traces_xml(&app.wizard_app_title, &app.wizard_traces);
+                            app.open_xml_viewer(app.wizard_app_title.clone(), xml);
+                        }
                         if ui.button(crate::i18n::t(lang, "Экспортировать в XML", "Export to XML"))
                             .on_hover_text(crate::i18n::t(lang, "Экспортировать список остатков в XML-файл", "Export leftover list to an XML file"))
                             .clicked()
@@ -83,14 +90,31 @@ pub fn render_wizard_modal(app: &mut PurgeCraftApp, ctx: &egui::Context) {
                                 close_wizard = true;
                             }
                             let selected_count = app.wizard_traces.iter().filter(|t| t.selected).count();
+                            let mut uninst_regs: Vec<String> = Vec::new();
+                            if let Some(ref target) = app.wizard_target_app {
+                                if !target.registry_path.is_empty() {
+                                    uninst_regs.push(target.registry_path.clone());
+                                }
+                            }
+                            for extra in &app.wizard_extra_apps {
+                                if !extra.registry_path.is_empty() {
+                                    uninst_regs.push(extra.registry_path.clone());
+                                }
+                            }
                             let del_btn = egui::Button::new(RichText::new(crate::i18n::t(lang, "Удалить", "Delete")).strong().color(Color32::WHITE))
                                 .fill(Color32::from_rgb(220, 38, 38));
-                            if ui.add_enabled(selected_count > 0, del_btn).clicked() {
-                                let uninst_reg = app.wizard_target_app.as_ref().map(|a| a.registry_path.clone());
+                            if ui.add_enabled(selected_count > 0 || !uninst_regs.is_empty(), del_btn).clicked() {
                                 let selected_traces: Vec<_> = app.wizard_traces.iter().filter(|t| t.selected).cloned().collect();
                                 app.wizard_phase = WizardPhase::Deleting;
                                 app.wizard_delete_progress = 0.0;
-                                app.wizard_delete_rx = Some(spawn_delete_leftovers_stream(app.wizard_app_title.clone(), selected_traces, uninst_reg));
+                                app.wizard_last_backup_dir = None;
+                                app.wizard_delete_rx = Some(spawn_delete_leftovers_stream(
+                                    app.wizard_app_title.clone(),
+                                    selected_traces,
+                                    uninst_regs,
+                                    app.settings.use_recycle_bin,
+                                    app.settings.backup_registry,
+                                ));
                             }
                         });
                     });
@@ -145,8 +169,19 @@ pub fn render_wizard_modal(app: &mut PurgeCraftApp, ctx: &egui::Context) {
 
                     ui.separator();
 
-                    // Bottom selection & summary row
+                    // Bottom selection, safety options & summary row
                     ui.horizontal_wrapped(|ui| {
+                        let mut safety_changed = false;
+                        if ui.checkbox(&mut app.settings.use_recycle_bin, crate::i18n::t(lang, "В Корзину", "Recycle Bin")).changed() {
+                            safety_changed = true;
+                        }
+                        if ui.checkbox(&mut app.settings.backup_registry, crate::i18n::t(lang, "Бэкап .reg", ".reg backup")).changed() {
+                            safety_changed = true;
+                        }
+                        if safety_changed {
+                            crate::settings::save_settings(&app.settings);
+                        }
+                        ui.separator();
                         if ui.button(crate::i18n::t(lang, "Выбрать все", "Select All")).clicked() {
                             for t in &mut app.wizard_traces {
                                 t.selected = true;
@@ -223,6 +258,12 @@ pub fn render_wizard_modal(app: &mut PurgeCraftApp, ctx: &egui::Context) {
                                 let _ = Command::new("notepad.exe").arg(log_p).spawn();
                             }
                         }
+                        if let Some(backup_dir) = &app.wizard_last_backup_dir {
+                            let link_color = if app.dark_mode { Color32::from_rgb(96, 165, 250) } else { Color32::from_rgb(37, 99, 235) };
+                            if ui.link(RichText::new(crate::i18n::t(lang, "Открыть бэкап (.reg)", "Open .reg backup")).underline().color(link_color)).clicked() {
+                                let _ = open::that(backup_dir);
+                            }
+                        }
 
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui.button(RichText::new(crate::i18n::t(lang, "Закрыть", "Close")).strong()).clicked() {
@@ -244,12 +285,17 @@ pub fn render_wizard_modal(app: &mut PurgeCraftApp, ctx: &egui::Context) {
         if let Some(target) = app.wizard_target_app.take() {
             app.remove_app_from_list(&target.id, &target.name);
         }
+        let extras = std::mem::take(&mut app.wizard_extra_apps);
+        for extra in extras {
+            app.remove_app_from_list(&extra.id, &extra.name);
+        }
         app.wizard_app_title.clear();
         app.wizard_traces.clear();
         app.wizard_report = None;
         app.wizard_scan_rx = None;
         app.wizard_delete_rx = None;
         app.wizard_xml_status = None;
+        app.wizard_last_backup_dir = None;
         let total_size: u64 = app.apps.iter().map(|a| a.size_bytes).sum();
         app.status_msg = format!("{} {}, {}", app.apps.len(), crate::i18n::t(lang, "программ", "programs"), format_size_lang(total_size, lang));
         if let Some(idx) = app.selected_app_idx {

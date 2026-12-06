@@ -5,6 +5,29 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.0] - 2026-12-06
+
+### Added
+- **Update Integrity & Beta Channel**: Added pure-Rust FIPS 180-4 SHA-256 verification against `SHA256SUMS.txt` before applying self-updates and wired the `check_beta` prerelease update channel.
+- **Safe Deletion Backups**: Added automatic `.reg` registry key export to `logs/backups/` (`backup_registry`) and Windows Recycle Bin deletion via `SHFileOperationW` (`use_recycle_bin`), with toggles in Settings and Removal Wizard.
+- **Built-in XML Viewer & Traced Apps Manager**: Added modal XML Viewer (`S17`) with clipboard copy and file save, plus a Traced Programs Database manager for `traced_apps.json`.
+- **Post-Tracker Binding & Related Packages**: Added `S15`/`S16` entry binding after installation tracking and `S18`/`S19` related/dependent package prompt on uninstall.
+- **CLI Self-Uninstall (`--uninstall`)**: Wired `--uninstall` command-line handling for the Control Panel entry.
+
+### Changed
+- **Maximum Performance Optimization**:
+  - Moved cold-start Win32/traced/known-app loading and icon extraction (`extract_app_icon`) to background worker threads so the window opens immediately with zero scroll stutter.
+  - Parallelized Win32 registry hive scanning, Steam manifest pre-indexing, `scan_startup_items`, `scan_leftovers`, `scan_windows_services` (with static `shlwapi` linking), `spawn_size_calculator`, and lock-free `parallel_dir_stats` across system and dev cleaners.
+  - Replaced `Get-AppxPackage` / `Get-ScheduledTask` with WinRT `PackageManager` and `Schedule.Service` COM, added zero-allocation ASCII case-insensitive search (`contains_ignore_case_fast`), and cached sorted Treemap lists.
+- **HTML Audit Export**: Added native `rfd` Save File dialog, HTML escaping, full RU/EN localization, and Startup entries table to `export_html`.
+- **Wired Existing Settings & Localization**: Connected `wizard_auto_start`, `popup_recent`, `show_recent_in_toolbar`, localized Explorer context menu labels, localized updater messages, and dynamic `CARGO_PKG_VERSION` in Control Panel registration.
+
+### Fixed
+- **XML Escaping & Batch Wizard State**: Added XML attribute/content escaping in `generate_traces_xml`, reset `wizard_phase` cleanly on batch leftover reviews, and ensured batch operations back up and remove Uninstall registry keys for all target apps.
+- **Modal Keyboard Guards & Hotkeys**: Included all new modals in `any_modal_open` / `close_all_modals` (`Esc` and `Del` protection), wired `Ctrl+,` (Settings) and `Ctrl+4` (Install Tracker), added auto-advance process tracking to `Batch Uninstall Queue`, added confirmation dialog for deleting startup items, and localized Treemap tab and remaining status/busy messages.
+
+---
+
 ## [1.1.1] - 2026-11-21
 
 ### Changed

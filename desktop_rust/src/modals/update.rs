@@ -34,6 +34,8 @@ pub fn render_update_modal(app: &mut PurgeCraftApp, ctx: &egui::Context) {
                         autoupdater::check_for_updates_async(
                             app.settings.github_repo.clone(),
                             env!("CARGO_PKG_VERSION").to_string(),
+                            app.settings.check_beta,
+                            lang,
                             app.update_tx.clone(),
                         );
                     }
@@ -60,7 +62,8 @@ pub fn render_update_modal(app: &mut PurgeCraftApp, ctx: &egui::Context) {
                 autoupdater::UpdateStatus::Available(info) => {
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(crate::i18n::t(lang, "Доступна новая версия", "New version available")).strong().color(Color32::from_rgb(59, 130, 246)));
-                        ui.label(RichText::new(format!("v{}", info.version)).strong());
+                        let beta_tag = if info.is_prerelease { " [Beta]" } else { "" };
+                        ui.label(RichText::new(format!("v{}{}", info.version, beta_tag)).strong());
                     });
                     ui.label(format!("{}: v{}  |  {}: v{}", crate::i18n::t(lang, "Текущая версия", "Current version"), env!("CARGO_PKG_VERSION"), crate::i18n::t(lang, "Новая", "New"), info.version));
                     ui.label(format!("{}: {}", crate::i18n::t(lang, "Размер файла", "File size"), format_size_lang(info.file_size, lang)));
@@ -79,7 +82,13 @@ pub fn render_update_modal(app: &mut PurgeCraftApp, ctx: &egui::Context) {
                         if ui.button(RichText::new(crate::i18n::t(lang, "Скачать и установить", "Download and install")).strong().color(Color32::WHITE))
                             .clicked()
                         {
-                            autoupdater::download_and_apply_update_async(info.download_url.clone(), app.update_tx.clone());
+                            autoupdater::download_and_apply_update_async(
+                                info.download_url.clone(),
+                                info.asset_name.clone(),
+                                info.sha256_url.clone(),
+                                lang,
+                                app.update_tx.clone(),
+                            );
                         }
 
                         if ui.button(crate::i18n::t(lang, "Открыть на GitHub", "Open on GitHub")).clicked() {
@@ -109,7 +118,7 @@ pub fn render_update_modal(app: &mut PurgeCraftApp, ctx: &egui::Context) {
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
                         if ui.button(RichText::new(crate::i18n::t(lang, "Перезапустить", "Restart")).strong().color(Color32::WHITE)).clicked() {
-                            if let Err(e) = autoupdater::restart_app() {
+                            if let Err(e) = autoupdater::restart_app(lang) {
                                 app.update_status = autoupdater::UpdateStatus::Error(e);
                             }
                         }
@@ -130,6 +139,8 @@ pub fn render_update_modal(app: &mut PurgeCraftApp, ctx: &egui::Context) {
                             autoupdater::check_for_updates_async(
                                 app.settings.github_repo.clone(),
                                 env!("CARGO_PKG_VERSION").to_string(),
+                                app.settings.check_beta,
+                                lang,
                                 app.update_tx.clone(),
                             );
                         }

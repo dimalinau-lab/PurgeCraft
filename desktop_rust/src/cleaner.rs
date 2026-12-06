@@ -7,31 +7,12 @@ use winreg::RegKey;
 
 use crate::scanner::{delete_dir_contents_safe, CREATE_NO_WINDOW};
 
-/// Fast bounded directory traversal: skips symlinks and caps recursion at max_depth
+/// Fast bounded directory traversal: delegates top-level calls to the lock-free parallel walker.
 pub fn count_dir_fast(dir: &Path, depth: usize) -> (usize, u64) {
-    if depth > 6 {
-        return (0, 0);
+    if depth == 0 {
+        return crate::scanner::parallel_dir_stats(&[dir], 6);
     }
-    let mut count = 0;
-    let mut total_size = 0;
-    if let Ok(entries) = std::fs::read_dir(dir) {
-        for entry in entries.flatten() {
-            if let Ok(meta) = entry.metadata() {
-                if meta.is_symlink() {
-                    continue;
-                }
-                if meta.is_dir() {
-                    let (sub_count, sub_size) = count_dir_fast(&entry.path(), depth + 1);
-                    count += sub_count;
-                    total_size += sub_size;
-                } else {
-                    count += 1;
-                    total_size += meta.len();
-                }
-            }
-        }
-    }
-    (count, total_size)
+    crate::scanner::get_folder_stats_seq(dir, depth, 6)
 }
 
 // ============================================================================
@@ -561,14 +542,8 @@ pub fn scan_dev_clean_items() -> Vec<DevCleanItem> {
 }
 
 fn sum_paths_fast(paths: &[PathBuf]) -> (usize, u64) {
-    let mut total_count = 0;
-    let mut total_size = 0;
-    for p in paths {
-        let (c, s) = count_dir_fast(p, 0);
-        total_count += c;
-        total_size += s;
-    }
-    (total_count, total_size)
+    let refs: Vec<&Path> = paths.iter().map(|p| p.as_path()).collect();
+    crate::scanner::parallel_dir_stats(&refs, 6)
 }
 
 pub fn clean_dev_clean_items(items: &[DevCleanItem]) -> (usize, u64) {
@@ -739,44 +714,28 @@ pub fn resolve_mui_string(input: &str) -> String {
         return trimmed.to_string();
     }
 
+    #[link(name = "shlwapi")]
     extern "system" {
-        fn LoadLibraryA(lpLibFileName: *const i8) -> *mut std::ffi::c_void;
-        fn FreeLibrary(hLibModule: *mut std::ffi::c_void) -> i32;
-        fn GetProcAddress(hModule: *mut std::ffi::c_void, lpProcName: *const i8) -> *mut std::ffi::c_void;
+        fn SHLoadIndirectString(
+            pszSource: *const u16,
+            pszOutBuf: *mut u16,
+            cchOutBuf: u32,
+            ppvReserved: *mut std::ffi::c_void,
+        ) -> i32;
     }
 
-    #[allow(non_snake_case)]
-    type SHLoadIndirectStringFn = unsafe extern "system" fn(
-        pszSource: *const u16,
-        pszOutBuf: *mut u16,
-        cchOutBuf: u32,
-        ppvReserved: *mut std::ffi::c_void,
-    ) -> i32;
-
-    // SAFETY: Loads system `shlwapi.dll`, resolves `SHLoadIndirectString`, passes valid
-    // null-terminated UTF-16 input and a 512-char writable buffer, and frees the module handle.
+    // SAFETY: `SHLoadIndirectString` is statically linked from `shlwapi.dll` and receives
+    // valid null-terminated UTF-16 input and a 512-char writable buffer.
     unsafe {
-        let shlwapi = LoadLibraryA(c"shlwapi.dll".as_ptr());
-        if !shlwapi.is_null() {
-            let func_ptr = GetProcAddress(shlwapi, c"SHLoadIndirectString".as_ptr());
-            let mut resolved_mui: Option<String> = None;
-            if !func_ptr.is_null() {
-                let func: SHLoadIndirectStringFn = std::mem::transmute(func_ptr);
-                let wide_src: Vec<u16> = OsStr::new(trimmed).encode_wide().chain(std::iter::once(0)).collect();
-                let mut buf: Vec<u16> = vec![0; 512];
-                let hr = func(wide_src.as_ptr(), buf.as_mut_ptr(), buf.len() as u32, std::ptr::null_mut());
-                if hr >= 0 {
-                    if let Some(pos) = buf.iter().position(|&c| c == 0) {
-                        buf.truncate(pos);
-                    }
-                    let res = OsString::from_wide(&buf).to_string_lossy().to_string();
-                    if !res.trim().is_empty() {
-                        resolved_mui = Some(res);
-                    }
-                }
+        let wide_src: Vec<u16> = OsStr::new(trimmed).encode_wide().chain(std::iter::once(0)).collect();
+        let mut buf: Vec<u16> = vec![0; 512];
+        let hr = SHLoadIndirectString(wide_src.as_ptr(), buf.as_mut_ptr(), buf.len() as u32, std::ptr::null_mut());
+        if hr >= 0 {
+            if let Some(pos) = buf.iter().position(|&c| c == 0) {
+                buf.truncate(pos);
             }
-            FreeLibrary(shlwapi);
-            if let Some(res) = resolved_mui {
+            let res = OsString::from_wide(&buf).to_string_lossy().to_string();
+            if !res.trim().is_empty() {
                 return res;
             }
         }
@@ -860,102 +819,133 @@ pub fn extract_binary_path_from_image_path(raw: &str) -> Option<String> {
 }
 
 pub fn scan_windows_services() -> Vec<ServiceItem> {
-    let mut services = Vec::new();
-
     let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
     let services_key = match hklm.open_subkey("SYSTEM\\CurrentControlSet\\Services") {
         Ok(k) => k,
-        Err(_) => return services,
+        Err(_) => return Vec::new(),
     };
+
+    let names: Vec<String> = services_key.enum_keys().flatten().collect();
+    if names.is_empty() {
+        return Vec::new();
+    }
 
     let sys_root_lower = std::env::var("SystemRoot")
         .unwrap_or_else(|_| r"c:\windows".to_string())
         .to_lowercase();
 
-    for name in services_key.enum_keys().flatten() {
-        let svc_key = match services_key.open_subkey(&name) {
-            Ok(k) => k,
-            Err(_) => continue,
-        };
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .clamp(2, 8)
+        .min(names.len());
+    let next_idx = std::sync::atomic::AtomicUsize::new(0);
 
-        let raw_display_name: String = svc_key.get_value("DisplayName").unwrap_or_else(|_| name.clone());
-        let display_name = resolve_mui_string(&raw_display_name);
-        let display_name = if display_name.starts_with('@') || display_name.trim().is_empty() {
-            name.clone()
-        } else {
-            display_name
-        };
+    let chunks: Vec<Vec<ServiceItem>> = std::thread::scope(|s| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                let names_ref = &names;
+                let idx_ref = &next_idx;
+                let sys_root_ref = &sys_root_lower;
+                s.spawn(move || {
+                    let hklm_local = RegKey::predef(HKEY_LOCAL_MACHINE);
+                    let Ok(svc_root) = hklm_local.open_subkey("SYSTEM\\CurrentControlSet\\Services") else {
+                        return Vec::new();
+                    };
+                    let mut local = Vec::new();
+                    loop {
+                        let idx = idx_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if idx >= names_ref.len() {
+                            break;
+                        }
+                        let name = &names_ref[idx];
+                        let Ok(svc_key) = svc_root.open_subkey(name) else {
+                            continue;
+                        };
 
-        let raw_description: String = svc_key.get_value("Description").unwrap_or_default();
-        let description = if raw_description.starts_with('@') {
-            let res = resolve_mui_string(&raw_description);
-            if res.starts_with('@') { String::new() } else { res }
-        } else {
-            raw_description
-        };
+                        let raw_display_name: String = svc_key.get_value("DisplayName").unwrap_or_else(|_| name.clone());
+                        let display_name = if raw_display_name.starts_with('@') {
+                            resolve_mui_string(&raw_display_name)
+                        } else {
+                            raw_display_name
+                        };
+                        let display_name = if display_name.starts_with('@') || display_name.trim().is_empty() {
+                            name.clone()
+                        } else {
+                            display_name
+                        };
 
-        let image_path: String = svc_key.get_value("ImagePath").unwrap_or_default();
-        let start_type_raw: u32 = svc_key.get_value("Start").unwrap_or(3);
-        let service_type_raw: u32 = svc_key.get_value("Type").unwrap_or(0x10);
+                        let raw_description: String = svc_key.get_value("Description").unwrap_or_default();
+                        let description = if raw_description.starts_with('@') {
+                            let res = resolve_mui_string(&raw_description);
+                            if res.starts_with('@') { String::new() } else { res }
+                        } else {
+                            raw_description
+                        };
 
-        // Type: 0x01 = Kernel Driver, 0x02 = File System Driver
-        let is_driver = (service_type_raw & 0x03) != 0;
+                        let image_path: String = svc_key.get_value("ImagePath").unwrap_or_default();
+                        let start_type_raw: u32 = svc_key.get_value("Start").unwrap_or(3);
+                        let service_type_raw: u32 = svc_key.get_value("Type").unwrap_or(0x10);
+                        let is_driver = (service_type_raw & 0x03) != 0;
+                        let binary_path = extract_binary_path_from_image_path(&image_path);
 
-        let binary_path = extract_binary_path_from_image_path(&image_path);
+                        let is_third_party = if let Some(bin) = &binary_path {
+                            let bin_lower = bin.to_lowercase();
+                            !bin_lower.starts_with(sys_root_ref.as_str())
+                        } else {
+                            false
+                        };
 
-        // Determine if third party
-        let is_third_party = if let Some(bin) = &binary_path {
-            let bin_lower = bin.to_lowercase();
-            !bin_lower.starts_with(&sys_root_lower)
-        } else {
-            false
-        };
+                        let is_zombie = if let Some(bin) = &binary_path {
+                            if !bin.is_empty() {
+                                let bin_lower = bin.to_lowercase();
+                                let name_lower = name.to_lowercase();
+                                if bin_lower.ends_with("svchost.exe")
+                                    || bin_lower.contains("system32")
+                                    || bin_lower.contains("syswow64")
+                                    || name_lower.starts_with("wmpnetworksvc")
+                                    || name_lower.starts_with("windefend")
+                                    || name_lower.starts_with("sense")
+                                    || name_lower.starts_with("securityhealth")
+                                    || name_lower.starts_with("wuauserv")
+                                    || bin_lower.contains(r"c:\programdata\microsoft\windows defender")
+                                {
+                                    false
+                                } else {
+                                    !Path::new(bin).exists()
+                                }
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        };
 
-        // Determine if zombie service:
-        // A service whose binary executable does NOT exist on the filesystem!
-        let is_zombie = if let Some(bin) = &binary_path {
-            if !bin.is_empty() {
-                let bin_lower = bin.to_lowercase();
-                let name_lower = name.to_lowercase();
+                        local.push(ServiceItem {
+                            name: name.clone(),
+                            display_name,
+                            description,
+                            image_path,
+                            binary_path,
+                            startup_type: ServiceStartupType::from_u32(start_type_raw),
+                            is_driver,
+                            is_third_party,
+                            is_zombie,
+                            status_text: String::new(),
+                        });
+                    }
+                    local
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap_or_default()).collect()
+    });
 
-                // Exclude svchost or standard system wrappers
-                if bin_lower.ends_with("svchost.exe")
-                    || bin_lower.contains("system32")
-                    || bin_lower.contains("syswow64")
-                    || name_lower.starts_with("wmpnetworksvc")
-                    || name_lower.starts_with("windefend")
-                    || name_lower.starts_with("sense")
-                    || name_lower.starts_with("securityhealth")
-                    || name_lower.starts_with("wuauserv")
-                    || bin_lower.contains(r"c:\programdata\microsoft\windows defender")
-                {
-                    false
-                } else {
-                    let p = Path::new(bin);
-                    !p.exists()
-                }
-            } else {
-                false
-            }
-        } else {
-            false
-        };
-
-        services.push(ServiceItem {
-            name,
-            display_name,
-            description,
-            image_path,
-            binary_path,
-            startup_type: ServiceStartupType::from_u32(start_type_raw),
-            is_driver,
-            is_third_party,
-            is_zombie,
-            status_text: String::new(),
-        });
+    let mut services = Vec::with_capacity(names.len());
+    for mut c in chunks {
+        services.append(&mut c);
     }
 
-    // Sort: zombie services first, then third-party, then alphabetically
     services.sort_by(|a, b| {
         b.is_zombie.cmp(&a.is_zombie)
             .then_with(|| b.is_third_party.cmp(&a.is_third_party))

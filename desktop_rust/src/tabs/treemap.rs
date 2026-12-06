@@ -1,16 +1,27 @@
 use eframe::egui::{self, Color32, RichText, Vec2, Stroke};
 use crate::app::PurgeCraftApp;
-use crate::types::{format_size, truncate_chars, open_system_folder};
+use crate::types::{format_size_lang, truncate_chars, open_system_folder};
 use crate::scanner;
 
 pub fn render_disk_treemap(app: &mut PurgeCraftApp, ui: &mut egui::Ui, filtered_indices: &[usize]) {
-    let mut sized_apps: Vec<(usize, u64)> = filtered_indices
-        .iter()
-        .map(|&idx| (idx, app.apps[idx].size_bytes))
-        .filter(|&(_, sz)| sz > 0)
-        .collect();
-
-    sized_apps.sort_by_key(|a| std::cmp::Reverse(a.1));
+    let lang = app.lang();
+    let cache_key = (
+        app.apps_generation,
+        app.category,
+        app.drive_filter,
+        app.search_query.to_lowercase(),
+    );
+    if app.treemap_cache_key.as_ref() != Some(&cache_key) {
+        let mut sorted: Vec<(usize, u64)> = filtered_indices
+            .iter()
+            .map(|&idx| (idx, app.apps[idx].size_bytes))
+            .filter(|&(_, sz)| sz > 0)
+            .collect();
+        sorted.sort_by_key(|a| std::cmp::Reverse(a.1));
+        app.cached_treemap_apps = sorted;
+        app.treemap_cache_key = Some(cache_key);
+    }
+    let sized_apps = app.cached_treemap_apps.clone();
 
     let total_bytes: u64 = sized_apps.iter().map(|(_, sz)| sz).sum();
     let max_bytes: u64 = sized_apps.first().map(|(_, sz)| *sz).unwrap_or(1);
@@ -30,10 +41,22 @@ pub fn render_disk_treemap(app: &mut PurgeCraftApp, ui: &mut egui::Ui, filtered_
         .inner_margin(10.0)
         .show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Анализ дискового пространства").heading());
+                ui.label(RichText::new(crate::i18n::t(lang, "Анализ дискового пространства", "Disk Space Analysis")).heading());
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(RichText::new(format!("Всего занято: {}", format_size(total_bytes))).strong().color(Color32::from_rgb(16, 185, 129)));
-                    ui.label(format!("Программ с известным размером: {}", sized_apps.len()));
+                    ui.label(
+                        RichText::new(format!(
+                            "{}: {}",
+                            crate::i18n::t(lang, "Всего занято", "Total used"),
+                            format_size_lang(total_bytes, lang)
+                        ))
+                        .strong()
+                        .color(Color32::from_rgb(16, 185, 129)),
+                    );
+                    ui.label(format!(
+                        "{}: {}",
+                        crate::i18n::t(lang, "Программ с известным размером", "Apps with known size"),
+                        sized_apps.len()
+                    ));
                 });
             });
 
@@ -75,8 +98,12 @@ pub fn render_disk_treemap(app: &mut PurgeCraftApp, ui: &mut egui::Ui, filtered_
     if sized_apps.is_empty() {
         ui.vertical_centered(|ui| {
             ui.add_space(40.0);
-            ui.label(RichText::new("Нет программ с подсчитанным размером").size(15.0).color(Color32::GRAY));
-            ui.label("Идет расчет размеров в фоновом режиме или выберите другую категорию.");
+            ui.label(RichText::new(crate::i18n::t(lang, "Нет программ с подсчитанным размером", "No apps with calculated size")).size(15.0).color(Color32::GRAY));
+            ui.label(crate::i18n::t(
+                lang,
+                "Идет расчет размеров в фоновом режиме или выберите другую категорию.",
+                "Sizes are being calculated in the background, or try another category.",
+            ));
         });
         return;
     }
@@ -161,7 +188,7 @@ pub fn render_disk_treemap(app: &mut PurgeCraftApp, ui: &mut egui::Ui, filtered_
 
                                 // Big Size & Percentage
                                 ui.horizontal(|ui| {
-                                    let size_str = format_size(sz);
+                                    let size_str = format_size_lang(sz, lang);
                                     ui.label(RichText::new(size_str).size(18.0).strong().color(
                                         if sz > 10 * 1024 * 1024 * 1024 {
                                             Color32::from_rgb(239, 68, 68)
@@ -176,7 +203,7 @@ pub fn render_disk_treemap(app: &mut PurgeCraftApp, ui: &mut egui::Ui, filtered_
 
                                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                         let drive = scanner::get_app_drive_letter(a);
-                                        ui.label(RichText::new(format!("Диск {}:", drive)).size(11.0).color(Color32::GRAY));
+                                        ui.label(RichText::new(format!("{} {}:", crate::i18n::t(lang, "Диск", "Drive"), drive)).size(11.0).color(Color32::GRAY));
                                     });
                                 });
 
@@ -197,10 +224,14 @@ pub fn render_disk_treemap(app: &mut PurgeCraftApp, ui: &mut egui::Ui, filtered_
                                     ui.label(RichText::new(pub_name).size(10.5).color(Color32::GRAY));
 
                                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                        if ui.small_button(RichText::new("Удалить").size(10.5)).clicked() {
+                                        if ui.small_button(RichText::new(crate::i18n::t(lang, "Удалить", "Uninstall")).size(10.5)).clicked() {
                                             app_to_uninstall = Some(a.clone());
                                         }
-                                        if !a.install_location.is_empty() && ui.small_button(RichText::new("Папка").size(10.5)).on_hover_text("Открыть папку программы").clicked() {
+                                        if !a.install_location.is_empty()
+                                            && ui.small_button(RichText::new(crate::i18n::t(lang, "Папка", "Folder")).size(10.5))
+                                                .on_hover_text(crate::i18n::t(lang, "Открыть папку программы", "Open program folder"))
+                                                .clicked()
+                                        {
                                             open_system_folder(&a.install_location, app.settings.use_total_commander);
                                         }
                                     });

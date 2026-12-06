@@ -31,6 +31,7 @@ fn main() -> eframe::Result<()> {
     } else {
         None
     };
+    let uninstall_self = args.iter().any(|a| a == "--uninstall");
 
     let app_icon = egui::IconData {
         rgba: include_bytes!("icon_64.rgba").to_vec(),
@@ -84,7 +85,9 @@ fn main() -> eframe::Result<()> {
             cc.egui_ctx.set_style(style);
 
             let mut app = PurgeCraftApp::default();
-            if let Some(installer) = track_arg {
+            if uninstall_self {
+                app.self_uninstall_open = true;
+            } else if let Some(installer) = track_arg {
                 if std::path::Path::new(&installer).exists() {
                     let stem = std::path::Path::new(&installer)
                         .file_stem()
@@ -100,13 +103,8 @@ fn main() -> eframe::Result<()> {
                 let stem = p.file_stem()
                     .map(|s| s.to_string_lossy().to_string())
                     .unwrap_or_else(|| clean_path.clone());
-                app.search_query = stem.clone();
-                if let Some(pos) = app.apps.iter().position(|a| {
-                    (!a.install_location.is_empty() && clean_path.to_lowercase().contains(&a.install_location.to_lowercase()))
-                        || a.name.to_lowercase().contains(&stem.to_lowercase())
-                }) {
-                    app.selected_app_idx = Some(pos);
-                }
+                app.search_query = stem;
+                app.pending_clean_path = Some(clean_path);
             }
             Ok(Box::new(app))
         }),

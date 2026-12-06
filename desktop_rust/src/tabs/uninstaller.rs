@@ -1,7 +1,6 @@
 use eframe::egui::{self, Color32, RichText, Vec2, Stroke};
 use egui_extras::{TableBuilder, Column};
 use crate::app::PurgeCraftApp;
-use crate::icons;
 use crate::scanner::{InstalledApp, save_known_apps};
 use crate::types::{SortColumn, SortOrder, format_size_lang, truncate_chars, jump_to_regedit, open_system_folder, UninstallerViewMode};
 use crate::ui::render_sort_header;
@@ -135,23 +134,14 @@ pub fn render_uninstaller_tab(app: &mut PurgeCraftApp, ui: &mut egui::Ui) {
                 // SINGLE APP DETAILS PANEL with 36x36 Icon
                 ui.horizontal(|ui| {
                     if !a_item.display_icon.is_empty() {
-                        if let Some(opt_tex) = app.icon_textures.get(&a_item.id) {
-                            if let Some(tex) = opt_tex {
-                                ui.image((tex.id(), egui::vec2(36.0, 36.0)));
-                            } else {
-                                let icon = if a_item.is_uwp { "🌐" } else if a_item.is_system_component { "⚙" } else { "📦" };
-                                ui.label(RichText::new(icon).size(26.0));
-                            }
+                        if let Some(Some(tex)) = app.icon_textures.get(&a_item.id) {
+                            ui.image((tex.id(), egui::vec2(36.0, 36.0)));
                         } else {
-                            let opt_img = icons::extract_app_icon(&a_item.display_icon);
-                            let tex_opt = opt_img.map(|img| ui.ctx().load_texture(&a_item.id, img, Default::default()));
-                            if let Some(ref tex) = tex_opt {
-                                ui.image((tex.id(), egui::vec2(36.0, 36.0)));
-                            } else {
-                                let icon = if a_item.is_uwp { "🌐" } else if a_item.is_system_component { "⚙" } else { "📦" };
-                                ui.label(RichText::new(icon).size(26.0));
+                            if !app.icon_textures.contains_key(&a_item.id) {
+                                app.request_app_icon(&a_item.id, &a_item.display_icon);
                             }
-                            app.icon_textures.insert(a_item.id.clone(), tex_opt);
+                            let icon = if a_item.is_uwp { "🌐" } else if a_item.is_system_component { "⚙" } else { "📦" };
+                            ui.label(RichText::new(icon).size(26.0));
                         }
                     } else {
                         let icon = if a_item.is_uwp { "🌐" } else if a_item.is_system_component { "⚙" } else { "📦" };
@@ -226,13 +216,19 @@ pub fn render_uninstaller_tab(app: &mut PurgeCraftApp, ui: &mut egui::Ui) {
                     }
                     ui.end_row();
 
-                    let is_traced = app.traced_apps.iter().any(|t| t.name.eq_ignore_ascii_case(&a_item.name) || t.id == a_item.id);
-                    if is_traced {
+                    let traced_match = app.traced_apps.iter().find(|t| t.name.eq_ignore_ascii_case(&a_item.name) || t.id == a_item.id).cloned();
+                    if let Some(traced) = traced_match {
                         ui.label(RichText::new(crate::i18n::t(lang, "Монитор:", "Tracker:")).color(meta_label_color));
                         let trace_label = crate::i18n::t(lang, "Отслежено", "Traced");
                         let trace_tip = crate::i18n::t(lang, "Компоненты зафиксированы монитором установки", "Components logged by install monitor");
-                        ui.label(RichText::new(trace_label).color(Color32::from_rgb(234, 179, 8)).strong())
-                            .on_hover_text(trace_tip);
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(trace_label).color(Color32::from_rgb(234, 179, 8)).strong())
+                                .on_hover_text(trace_tip);
+                            if ui.link(RichText::new("XML").small()).clicked() {
+                                let xml = crate::scanner::generate_traces_xml(&traced.name, &traced.traces);
+                                app.open_xml_viewer(traced.name, xml);
+                            }
+                        });
                         ui.end_row();
                     }
                 });
@@ -328,6 +324,8 @@ pub fn render_uninstaller_tab(app: &mut PurgeCraftApp, ui: &mut egui::Ui) {
             let mut app_to_remove_entry = None;
             let mut app_to_dismiss_single: Option<String> = None;
             let mut app_to_dismiss_all = false;
+            let mut app_to_view_xml: Option<crate::scanner::TracedApp> = None;
+            let mut icons_to_request: Vec<(String, String)> = Vec::new();
 
             if app.uninstaller_view == UninstallerViewMode::DiskTreemap {
                 crate::tabs::render_disk_treemap(app, ui, &filtered_indices);
@@ -481,7 +479,8 @@ pub fn render_uninstaller_tab(app: &mut PurgeCraftApp, ui: &mut egui::Ui) {
                                                          force: &mut Option<InstalledApp>,
                                                          remove_entry: &mut Option<InstalledApp>,
                                                          dismiss_single: &mut Option<String>,
-                                                         dismiss_all: &mut bool| {
+                                                         dismiss_all: &mut bool,
+                                                         view_xml: &mut Option<crate::scanner::TracedApp>| {
                                 if ui.button(crate::i18n::t(lang, "Деинсталляция...", "Uninstall...")).clicked() {
                                     *uninst = Some(target_app.clone());
                                     ui.close_menu();
@@ -514,6 +513,12 @@ pub fn render_uninstaller_tab(app: &mut PurgeCraftApp, ui: &mut egui::Ui) {
                                     let _ = open::that(url);
                                     ui.close_menu();
                                 }
+                                if let Some(traced) = app.traced_apps.iter().find(|t| t.name.eq_ignore_ascii_case(&target_app.name) || t.id == target_app.id) {
+                                    if ui.button(crate::i18n::t(lang, "Просмотреть в XML...", "View in XML...")).clicked() {
+                                        *view_xml = Some(traced.clone());
+                                        ui.close_menu();
+                                    }
+                                }
                                 if target_app.is_new {
                                     ui.separator();
                                     if ui.button(crate::i18n::t(lang, "Снять отметку «Новое» с этой программы", "Dismiss \"New\" mark for this program")).clicked() {
@@ -537,32 +542,23 @@ pub fn render_uninstaller_tab(app: &mut PurgeCraftApp, ui: &mut egui::Ui) {
                                     app_to_uninstall = Some(item_app.clone());
                                 }
                                 cell_resp.context_menu(|ui| {
-                                    show_row_context_menu(ui, item_app, &mut app_to_uninstall, &mut app_to_force, &mut app_to_remove_entry, &mut app_to_dismiss_single, &mut app_to_dismiss_all);
+                                    show_row_context_menu(ui, item_app, &mut app_to_uninstall, &mut app_to_force, &mut app_to_remove_entry, &mut app_to_dismiss_single, &mut app_to_dismiss_all, &mut app_to_view_xml);
                                 });
                             };
 
                             // Column 1: Name with REAL 24x24 ICON & CONTEXT MENU
                             let (_, resp1) = row.col(|ui| {
                                 ui.horizontal(|ui| {
-                                    // Render real icon if available, or load on demand
+                                    // Render real icon if cached, or queue background extraction
                                     if !item_app.display_icon.is_empty() {
-                                        if let Some(opt_tex) = app.icon_textures.get(&item_app.id) {
-                                            if let Some(tex) = opt_tex {
-                                                ui.image((tex.id(), egui::vec2(22.0, 22.0)));
-                                            } else {
-                                                let icon = if item_app.is_uwp { "🌐" } else if item_app.is_system_component { "⚙" } else { "📦" };
-                                                ui.label(RichText::new(icon).size(16.0));
-                                            }
+                                        if let Some(Some(tex)) = app.icon_textures.get(&item_app.id) {
+                                            ui.image((tex.id(), egui::vec2(22.0, 22.0)));
                                         } else {
-                                            let opt_img = icons::extract_app_icon(&item_app.display_icon);
-                                            let tex_opt = opt_img.map(|img| ui.ctx().load_texture(&item_app.id, img, Default::default()));
-                                            if let Some(ref tex) = tex_opt {
-                                                ui.image((tex.id(), egui::vec2(22.0, 22.0)));
-                                            } else {
-                                                let icon = if item_app.is_uwp { "🌐" } else if item_app.is_system_component { "⚙" } else { "📦" };
-                                                ui.label(RichText::new(icon).size(16.0));
+                                            if !app.icon_textures.contains_key(&item_app.id) {
+                                                icons_to_request.push((item_app.id.clone(), item_app.display_icon.clone()));
                                             }
-                                            app.icon_textures.insert(item_app.id.clone(), tex_opt);
+                                            let icon = if item_app.is_uwp { "🌐" } else if item_app.is_system_component { "⚙" } else { "📦" };
+                                            ui.label(RichText::new(icon).size(16.0));
                                         }
                                     } else {
                                         let icon = if item_app.is_uwp { "🌐" } else if item_app.is_system_component { "⚙" } else { "📦" };
@@ -669,6 +665,9 @@ pub fn render_uninstaller_tab(app: &mut PurgeCraftApp, ui: &mut egui::Ui) {
                 });
             }
 
+            for (id, raw_icon) in icons_to_request {
+                app.request_app_icon(&id, &raw_icon);
+            }
             if let Some(id_to_clear) = app_to_dismiss_single {
                 if let Some(a_mut) = app.apps.iter_mut().find(|a| a.id == id_to_clear) {
                     a_mut.is_new = false;
@@ -701,6 +700,10 @@ pub fn render_uninstaller_tab(app: &mut PurgeCraftApp, ui: &mut egui::Ui) {
             if let Some(app_to_rem) = app_to_remove_entry {
                 app.remove_entry_confirm_app = Some(app_to_rem);
                 app.remove_entry_confirm_open = true;
+            }
+            if let Some(traced) = app_to_view_xml {
+                let xml = crate::scanner::generate_traces_xml(&traced.name, &traced.traces);
+                app.open_xml_viewer(traced.name, xml);
             }
         });
 }

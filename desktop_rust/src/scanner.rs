@@ -239,13 +239,14 @@ pub fn clean_uwp_package_name(raw_name: &str) -> String {
 pub fn scan_uwp_apps() -> Vec<InstalledApp> {
     let mut uwp_apps = Vec::new();
 
-    // Query non-framework UWP packages via PowerShell JSON
-    let cmd = r#"Get-AppxPackage | Where-Object { -not $_.IsFramework -and -not $_.NonRemovable } | Select-Object Name, Version, Publisher, PackageFullName, InstallLocation | ConvertTo-Json -Compress"#;
+    // Query non-framework, non-system UWP packages via WinRT PackageManager (much faster than Get-AppxPackage)
+    // Folder sizes are computed asynchronously in parallel by `spawn_size_calculator`.
+    let cmd = r#"$pm=[Windows.Management.Deployment.PackageManager,Windows.Management.Deployment,ContentType=WindowsRuntime]::new();$pm.FindPackagesForUser('')|Where-Object{-not $_.IsFramework -and $_.SignatureKind -ne 'System'}|ForEach-Object{$v=$_.Id.Version;[PSCustomObject]@{Name=$_.Id.Name;Version="$($v.Major).$($v.Minor).$($v.Build).$($v.Revision)";Publisher=$_.Id.Publisher;PackageFullName=$_.Id.FullName;InstallLocation=$(try{$_.InstalledLocation.Path}catch{''})}}|ConvertTo-Json -Compress"#;
     let mut command = Command::new("powershell");
     #[cfg(windows)]
     command.creation_flags(CREATE_NO_WINDOW);
     let output = command
-        .args(["-NoProfile", "-NonInteractive", "-Command", cmd])
+        .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", cmd])
         .output();
 
     if let Ok(out) = output {
@@ -263,6 +264,7 @@ pub fn scan_uwp_apps() -> Vec<InstalledApp> {
                     Vec::new()
                 };
 
+                uwp_apps.reserve(list.len());
                 for item in list {
                     if item.name.is_empty() || item.package_full_name.is_empty() {
                         continue;
@@ -282,19 +284,13 @@ pub fn scan_uwp_apps() -> Vec<InstalledApp> {
                         item.publisher.clone()
                     };
 
-                    let size_bytes = if !item.install_location.is_empty() {
-                        get_folder_size(Path::new(&item.install_location))
-                    } else {
-                        0
-                    };
-
                     uwp_apps.push(InstalledApp {
                         id: item.package_full_name.clone(),
                         name: clean_name,
                         version: item.version,
                         publisher: clean_publisher,
                         install_date: "Магазин Windows".to_string(),
-                        size_bytes,
+                        size_bytes: 0,
                         install_location: item.install_location,
                         uninstall_string: format!(
                             "powershell -NoProfile -Command \"Remove-AppxPackage -Package '{}'\"",
@@ -445,171 +441,278 @@ pub fn find_steam_game_details(steam_id: &str) -> Option<SteamGameDetails> {
     None
 }
 
-pub fn scan_win32_apps() -> Vec<InstalledApp> {
-    let mut apps = Vec::new();
-    let mut seen_ids = HashSet::new();
-
-    let hives = [
-        (HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall", KEY_WOW64_64KEY, true),
-        (HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall", KEY_WOW64_32KEY, false),
-        (HKEY_CURRENT_USER, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall", 0, true),
-    ];
-
-    for (root_hive, sub_path, flags, is_64) in hives {
-        let root = RegKey::predef(root_hive);
-        let open_flags = KEY_READ | flags;
-        if let Ok(uninstall_key) = root.open_subkey_with_flags(sub_path, open_flags) {
-            for subkey_name in uninstall_key.enum_keys().filter_map(|k| k.ok()) {
-                if let Ok(app_key) = uninstall_key.open_subkey_with_flags(&subkey_name, open_flags) {
-                    let name = get_string_value(&app_key, "DisplayName");
-                    if name.trim().is_empty() {
-                        continue;
-                    }
-
-                    if seen_ids.contains(&subkey_name) {
-                        continue;
-                    }
-                    seen_ids.insert(subkey_name.clone());
-
-                    let version = get_string_value(&app_key, "DisplayVersion");
-                    let publisher = get_string_value(&app_key, "Publisher");
-                    let install_date = get_string_value(&app_key, "InstallDate");
-                    let location = get_string_value(&app_key, "InstallLocation");
-                    let uninstall_str = get_string_value(&app_key, "UninstallString");
-                    let size_kb = get_u64_value(&app_key, "EstimatedSize");
-                    let sys_comp = get_u64_value(&app_key, "SystemComponent") == 1;
-
-                    let display_icon = get_string_value(&app_key, "DisplayIcon");
-                    let mut clean_icon = if !display_icon.is_empty() {
-                        display_icon.trim().to_string()
-                    } else if !location.is_empty() {
-                        let p = Path::new(&location);
-                        if p.is_file() {
-                            location.trim().to_string()
-                        } else if let Ok(entries) = std::fs::read_dir(p) {
-                            entries.flatten()
-                                .find(|e| e.path().extension().map(|ext| ext.eq_ignore_ascii_case("exe") || ext.eq_ignore_ascii_case("ico")).unwrap_or(false))
-                                .map(|e| e.path().to_string_lossy().to_string())
-                                .unwrap_or_default()
-                        } else {
-                            String::new()
+/// Pre-indexes all Steam `appmanifest_<id>.acf` files in a single pass across all Steam libraries.
+fn build_steam_manifest_map() -> std::collections::HashMap<String, SteamGameDetails> {
+    let mut map = std::collections::HashMap::new();
+    for lib_dir in get_all_steam_library_folders() {
+        let steamapps = lib_dir.join("steamapps");
+        let Ok(entries) = std::fs::read_dir(&steamapps) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let file_name = entry.file_name();
+            let Some(name_str) = file_name.to_str() else {
+                continue;
+            };
+            let Some(id_part) = name_str.strip_prefix("appmanifest_").and_then(|s| s.strip_suffix(".acf")) else {
+                continue;
+            };
+            let acf = entry.path();
+            if let Ok(content) = std::fs::read_to_string(&acf) {
+                let mut installdir = String::new();
+                let mut size_on_disk = 0u64;
+                for line in content.lines() {
+                    let l = line.trim();
+                    if l.starts_with("\"installdir\"") {
+                        if let Some(val) = l.split('"').nth(3) {
+                            installdir = val.to_string();
                         }
-                    } else {
-                        String::new()
-                    };
-
-                    if clean_icon.is_empty() && !uninstall_str.is_empty() {
-                        let trimmed = uninstall_str.trim().trim_matches('"');
-                        let exe_candidate = crate::types::slice_through_ascii_ignore_case(trimmed, ".exe").unwrap_or("");
-                        if !exe_candidate.is_empty() && Path::new(exe_candidate).exists() {
-                            clean_icon = exe_candidate.to_string();
+                    } else if l.starts_with("\"SizeOnDisk\"") {
+                        if let Some(val) = l.split('"').nth(3) {
+                            size_on_disk = val.trim().parse::<u64>().unwrap_or(0);
                         }
                     }
-
-                    let is_steam = subkey_name.starts_with("Steam App ") || uninstall_str.contains("steam://");
-                    let steam_id = if let Some(stripped) = subkey_name.strip_prefix("Steam App ") {
-                        Some(stripped.trim().to_string())
-                    } else if let Some(pos) = uninstall_str.find("steam://uninstall/") {
-                        let id_part = &uninstall_str[pos + 18..];
-                        let clean_id: String = id_part.chars().take_while(|c| c.is_ascii_digit()).collect();
-                        if !clean_id.is_empty() { Some(clean_id) } else { None }
-                    } else {
-                        None
-                    };
-
-                    let raw_loc = if !location.trim().is_empty() {
-                        let loc = location.trim().to_string();
-                        let loc_low = loc.to_lowercase();
-                        if loc_low.ends_with(r"\steam\games") || loc_low.ends_with(r"/steam/games") {
-                            String::new()
-                        } else {
-                            loc
-                        }
-                    } else if !clean_icon.is_empty() {
-                        let f = clean_icon.split(',').next().unwrap_or(&clean_icon).trim().trim_matches('"');
-                        let parent = Path::new(f).parent().map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
-                        let parent_low = parent.to_lowercase();
-                        if parent_low.ends_with(r"\steam\games") || parent_low.ends_with(r"/steam/games") || (parent_low.contains("steam") && parent_low.ends_with(r"\games")) {
-                            // C:\Program Files (x86)\Steam\steam\games is Steam's icon cache directory, NEVER a game folder!
-                            String::new()
-                        } else {
-                            parent
-                        }
-                    } else if !uninstall_str.trim().is_empty() && !is_steam {
-                        let exe_candidate = crate::types::extract_exe_prefix(&uninstall_str);
-                        Path::new(exe_candidate).parent().map(|p| p.to_string_lossy().to_string()).unwrap_or_default()
-                    } else {
-                        String::new()
-                    };
-
-                    let mut resolved_location = if !raw_loc.is_empty() {
-                        let p = Path::new(&raw_loc);
-                        if let Some(file_name) = p.file_name().and_then(|n| n.to_str()) {
-                            let lower = file_name.to_lowercase();
-                            if lower == "bin" || lower == "cmd" || lower == "x64" || lower == "x86" || lower == "app" {
-                                p.parent().map(|parent| parent.to_string_lossy().to_string()).unwrap_or(raw_loc)
-                            } else {
-                                raw_loc
-                            }
-                        } else {
-                            raw_loc
-                        }
-                    } else {
-                        String::new()
-                    };
-
-                    let mut size_bytes = size_kb * 1024;
-                    if let Some(ref sid) = steam_id {
-                        if let Some(details) = find_steam_game_details(sid) {
-                            if resolved_location.is_empty()
-                                || !Path::new(&resolved_location).exists()
-                                || resolved_location.to_lowercase().contains(r"\steam\games")
-                            {
-                                resolved_location = details.install_location;
-                            }
-                            if details.size_bytes > 0 {
-                                size_bytes = details.size_bytes;
-                            }
-                        }
-                    }
-
-                    let hive_str = if root_hive == HKEY_LOCAL_MACHINE { "HKLM" } else { "HKCU" };
-                    let actual_sub_path = if flags == KEY_WOW64_32KEY && root_hive == HKEY_LOCAL_MACHINE {
-                        r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall"
-                    } else {
-                        sub_path
-                    };
-                    let reg_path = format!("{}\\{}\\{}", hive_str, actual_sub_path, subkey_name);
-
-                    let is_steam = subkey_name.starts_with("Steam App ") || uninstall_str.contains("steam://");
-                    let is_epic = publisher.to_lowercase().contains("epic games") || uninstall_str.contains("com.epicgames.launcher") || reg_path.contains("EpicGames");
-                    let source_badge = if is_steam {
-                        "[Steam]".to_string()
-                    } else if is_epic {
-                        "[Epic]".to_string()
-                    } else {
-                        String::new()
-                    };
-
-                    apps.push(InstalledApp {
-                        id: subkey_name,
-                        name: name.trim().to_string(),
-                        version: version.trim().to_string(),
-                        publisher: publisher.trim().to_string(),
-                        install_date: install_date.trim().to_string(),
-                        size_bytes,
-                        install_location: resolved_location,
-                        uninstall_string: uninstall_str.trim().to_string(),
-                        registry_path: reg_path,
-                        is_64bit: is_64,
-                        is_system_component: sys_comp,
-                        is_uwp: false,
-                        package_full_name: String::new(),
-                        display_icon: clean_icon,
-                        is_new: false,
-                        source_badge,
-                    });
                 }
+                let common_dir = if !installdir.is_empty() {
+                    steamapps.join("common").join(&installdir)
+                } else {
+                    steamapps.join("common")
+                };
+                let final_location = if common_dir.exists() {
+                    common_dir.to_string_lossy().to_string()
+                } else {
+                    steamapps.to_string_lossy().to_string()
+                };
+                map.insert(
+                    id_part.trim().to_string(),
+                    SteamGameDetails {
+                        install_location: final_location,
+                        size_bytes: size_on_disk,
+                        acf_path: Some(acf),
+                    },
+                );
+            }
+        }
+    }
+    map
+}
+
+fn scan_win32_hive(
+    root_hive: winreg::HKEY,
+    sub_path: &str,
+    flags: u32,
+    is_64: bool,
+    steam_map: &std::collections::HashMap<String, SteamGameDetails>,
+) -> Vec<InstalledApp> {
+    let mut apps = Vec::new();
+    let root = RegKey::predef(root_hive);
+    let open_flags = KEY_READ | flags;
+    let Ok(uninstall_key) = root.open_subkey_with_flags(sub_path, open_flags) else {
+        return apps;
+    };
+    let hive_str = if root_hive == HKEY_LOCAL_MACHINE { "HKLM" } else { "HKCU" };
+    let actual_sub_path = if flags == KEY_WOW64_32KEY && root_hive == HKEY_LOCAL_MACHINE {
+        r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall"
+    } else {
+        sub_path
+    };
+
+    for subkey_name in uninstall_key.enum_keys().filter_map(|k| k.ok()) {
+        let Ok(app_key) = uninstall_key.open_subkey_with_flags(&subkey_name, open_flags) else {
+            continue;
+        };
+        let name = get_string_value(&app_key, "DisplayName");
+        if name.trim().is_empty() {
+            continue;
+        }
+
+        let version = get_string_value(&app_key, "DisplayVersion");
+        let publisher = get_string_value(&app_key, "Publisher");
+        let install_date = get_string_value(&app_key, "InstallDate");
+        let location = get_string_value(&app_key, "InstallLocation");
+        let uninstall_str = get_string_value(&app_key, "UninstallString");
+        let size_kb = get_u64_value(&app_key, "EstimatedSize");
+        let sys_comp = get_u64_value(&app_key, "SystemComponent") == 1;
+
+        let display_icon = get_string_value(&app_key, "DisplayIcon");
+        let mut clean_icon = if !display_icon.is_empty() {
+            display_icon.trim().to_string()
+        } else if !location.is_empty() {
+            let p = Path::new(&location);
+            if p.is_file() {
+                location.trim().to_string()
+            } else if let Ok(entries) = std::fs::read_dir(p) {
+                entries
+                    .flatten()
+                    .find(|e| {
+                        e.path()
+                            .extension()
+                            .map(|ext| ext.eq_ignore_ascii_case("exe") || ext.eq_ignore_ascii_case("ico"))
+                            .unwrap_or(false)
+                    })
+                    .map(|e| e.path().to_string_lossy().to_string())
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            }
+        } else {
+            String::new()
+        };
+
+        if clean_icon.is_empty() && !uninstall_str.is_empty() {
+            let trimmed = uninstall_str.trim().trim_matches('"');
+            let exe_candidate = crate::types::slice_through_ascii_ignore_case(trimmed, ".exe").unwrap_or("");
+            if !exe_candidate.is_empty() && Path::new(exe_candidate).exists() {
+                clean_icon = exe_candidate.to_string();
+            }
+        }
+
+        let is_steam = subkey_name.starts_with("Steam App ") || uninstall_str.contains("steam://");
+        let steam_id = if let Some(stripped) = subkey_name.strip_prefix("Steam App ") {
+            Some(stripped.trim().to_string())
+        } else if let Some(pos) = uninstall_str.find("steam://uninstall/") {
+            let id_part = &uninstall_str[pos + 18..];
+            let clean_id: String = id_part.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if !clean_id.is_empty() { Some(clean_id) } else { None }
+        } else {
+            None
+        };
+
+        let raw_loc = if !location.trim().is_empty() {
+            let loc = location.trim().to_string();
+            let loc_low = loc.to_lowercase();
+            if loc_low.ends_with(r"\steam\games") || loc_low.ends_with(r"/steam/games") {
+                String::new()
+            } else {
+                loc
+            }
+        } else if !clean_icon.is_empty() {
+            let f = clean_icon.split(',').next().unwrap_or(&clean_icon).trim().trim_matches('"');
+            let parent = Path::new(f).parent().map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
+            let parent_low = parent.to_lowercase();
+            if parent_low.ends_with(r"\steam\games")
+                || parent_low.ends_with(r"/steam/games")
+                || (parent_low.contains("steam") && parent_low.ends_with(r"\games"))
+            {
+                String::new()
+            } else {
+                parent
+            }
+        } else if !uninstall_str.trim().is_empty() && !is_steam {
+            let exe_candidate = crate::types::extract_exe_prefix(&uninstall_str);
+            Path::new(exe_candidate).parent().map(|p| p.to_string_lossy().to_string()).unwrap_or_default()
+        } else {
+            String::new()
+        };
+
+        let mut resolved_location = if !raw_loc.is_empty() {
+            let p = Path::new(&raw_loc);
+            if let Some(file_name) = p.file_name().and_then(|n| n.to_str()) {
+                let lower = file_name.to_lowercase();
+                if lower == "bin" || lower == "cmd" || lower == "x64" || lower == "x86" || lower == "app" {
+                    p.parent().map(|parent| parent.to_string_lossy().to_string()).unwrap_or(raw_loc)
+                } else {
+                    raw_loc
+                }
+            } else {
+                raw_loc
+            }
+        } else {
+            String::new()
+        };
+
+        let mut size_bytes = size_kb * 1024;
+        if let Some(ref sid) = steam_id {
+            if let Some(details) = steam_map.get(sid.as_str()) {
+                if resolved_location.is_empty()
+                    || !Path::new(&resolved_location).exists()
+                    || resolved_location.to_lowercase().contains(r"\steam\games")
+                {
+                    resolved_location = details.install_location.clone();
+                }
+                if details.size_bytes > 0 {
+                    size_bytes = details.size_bytes;
+                }
+            }
+        }
+
+        let reg_path = format!("{}\\{}\\{}", hive_str, actual_sub_path, subkey_name);
+        let is_epic = publisher.to_lowercase().contains("epic games")
+            || uninstall_str.contains("com.epicgames.launcher")
+            || reg_path.contains("EpicGames");
+        let source_badge = if is_steam {
+            "[Steam]".to_string()
+        } else if is_epic {
+            "[Epic]".to_string()
+        } else {
+            String::new()
+        };
+
+        apps.push(InstalledApp {
+            id: subkey_name,
+            name: name.trim().to_string(),
+            version: version.trim().to_string(),
+            publisher: publisher.trim().to_string(),
+            install_date: install_date.trim().to_string(),
+            size_bytes,
+            install_location: resolved_location,
+            uninstall_string: uninstall_str.trim().to_string(),
+            registry_path: reg_path,
+            is_64bit: is_64,
+            is_system_component: sys_comp,
+            is_uwp: false,
+            package_full_name: String::new(),
+            display_icon: clean_icon,
+            is_new: false,
+            source_badge,
+        });
+    }
+    apps
+}
+
+pub fn scan_win32_apps() -> Vec<InstalledApp> {
+    let steam_map = build_steam_manifest_map();
+    let (apps_64, apps_32, apps_cu) = std::thread::scope(|s| {
+        let h64 = s.spawn(|| {
+            scan_win32_hive(
+                HKEY_LOCAL_MACHINE,
+                r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
+                KEY_WOW64_64KEY,
+                true,
+                &steam_map,
+            )
+        });
+        let h32 = s.spawn(|| {
+            scan_win32_hive(
+                HKEY_LOCAL_MACHINE,
+                r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
+                KEY_WOW64_32KEY,
+                false,
+                &steam_map,
+            )
+        });
+        let hcu = s.spawn(|| {
+            scan_win32_hive(
+                HKEY_CURRENT_USER,
+                r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
+                0,
+                true,
+                &steam_map,
+            )
+        });
+        (
+            h64.join().unwrap_or_default(),
+            h32.join().unwrap_or_default(),
+            hcu.join().unwrap_or_default(),
+        )
+    });
+
+    let mut apps = Vec::with_capacity(apps_64.len() + apps_32.len() + apps_cu.len());
+    let mut seen_ids = HashSet::with_capacity(apps_64.len() + apps_32.len() + apps_cu.len());
+    for batch in [apps_64, apps_32, apps_cu] {
+        for app in batch {
+            if seen_ids.insert(app.id.clone()) {
+                apps.push(app);
             }
         }
     }
@@ -881,11 +984,9 @@ pub fn calculate_startup_impact(name: &str, command: &str) -> StartupImpact {
     StartupImpact::Low
 }
 
-pub fn scan_startup_items() -> Vec<StartupItem> {
+fn scan_startup_registry() -> Vec<StartupItem> {
     let mut items = Vec::new();
     let mut seen_ids = HashSet::new();
-
-    // 1. Registry Run & RunOnce targets
     let targets = [
         (HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Run", "hklm_run", "Реестр (Все пользователи)", true),
         (HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Run", "hklm_run", "Реестр (Все пользователи, 32-бит)", true),
@@ -899,11 +1000,9 @@ pub fn scan_startup_items() -> Vec<StartupItem> {
         if let Ok(key) = root.open_subkey_with_flags(sub_path, KEY_READ) {
             for (val_name, val_data) in key.enum_values().filter_map(|v| v.ok()) {
                 let id = format!("{}_{}", source_type, val_name);
-                if seen_ids.contains(&id) {
+                if !seen_ids.insert(id.clone()) {
                     continue;
                 }
-                seen_ids.insert(id.clone());
-
                 let disabled = is_registry_run_disabled(root_hive, &val_name);
                 let cmd_str = val_data.to_string();
                 let impact = calculate_startup_impact(&val_name, &cmd_str);
@@ -922,8 +1021,12 @@ pub fn scan_startup_items() -> Vec<StartupItem> {
             }
         }
     }
+    items
+}
 
-    // 2. Start Menu Startup folders
+fn scan_startup_folders() -> Vec<StartupItem> {
+    let mut items = Vec::new();
+    let mut seen_ids = HashSet::new();
     let mut startup_dirs = Vec::new();
     if let Ok(appdata) = std::env::var("APPDATA") {
         startup_dirs.push((format!(r"{}\Microsoft\Windows\Start Menu\Programs\Startup", appdata), "Меню Пуск (Пользователь)"));
@@ -952,11 +1055,9 @@ pub fn scan_startup_items() -> Vec<StartupItem> {
 
                     let full_p = file_path.to_string_lossy().to_string();
                     let id = format!("startmenu_{}", clean_name);
-                    if seen_ids.contains(&id) {
+                    if !seen_ids.insert(id.clone()) {
                         continue;
                     }
-                    seen_ids.insert(id.clone());
-
                     let impact = calculate_startup_impact(&clean_name, &full_p);
                     items.push(StartupItem {
                         id,
@@ -974,13 +1075,19 @@ pub fn scan_startup_items() -> Vec<StartupItem> {
             }
         }
     }
+    items
+}
 
-    // 3. Task Scheduler (non-Windows third-party tasks)
-    let ps_cmd = r#"Get-ScheduledTask | Where-Object { $_.TaskPath -notmatch 'Microsoft\\Windows' } | ForEach-Object { [PSCustomObject]@{ TaskName=$_.TaskName; TaskPath=$_.TaskPath; State=$_.State; Command=($_.Actions | ForEach-Object { $_.Execute + ' ' + $_.Arguments } | Out-String).Trim() } } | ConvertTo-Json -Compress"#;
+fn scan_startup_scheduled_tasks() -> Vec<StartupItem> {
+    let mut items = Vec::new();
+    let mut seen_ids = HashSet::new();
+
+    // Lightweight Schedule.Service COM enumeration (avoids loading heavy ScheduledTasks CIM module)
+    let ps_cmd = r#"$s=New-Object -ComObject Schedule.Service;$s.Connect();$out=New-Object System.Collections.Generic.List[object];function Walk($f){foreach($t in $f.GetTasks(0)){$p=$t.Path;if($p -notmatch '^\\Microsoft\\Windows\\'){ $act=($t.Definition.Actions|ForEach-Object{"$($_.Path) $($_.Arguments)".Trim()}) -join '; ';$dir=if($p -match '^(.*\\)[^\\]+$'){$matches[1]}else{'\'};$out.Add([PSCustomObject]@{TaskName=$t.Name;TaskPath=$dir;State=$(if($t.Enabled){3}else{1});Command=$act})}};foreach($sub in $f.GetFolders(0)){if($sub.Path -notmatch '^\\Microsoft\\Windows($|\\)'){Walk $sub}}};Walk $s.GetFolder('\');$out|ConvertTo-Json -Compress"#;
     let mut command = Command::new("powershell");
     #[cfg(windows)]
     command.creation_flags(CREATE_NO_WINDOW);
-    if let Ok(out) = command.args(["-NoProfile", "-NonInteractive", "-Command", ps_cmd]).output() {
+    if let Ok(out) = command.args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", ps_cmd]).output() {
         if out.status.success() {
             let json_str = String::from_utf8_lossy(&out.stdout);
             let trimmed = json_str.trim();
@@ -999,15 +1106,12 @@ pub fn scan_startup_items() -> Vec<StartupItem> {
                     }
                     let full_task_name = format!("{}{}", t.task_path, t.task_name);
                     let id = format!("task_{}", full_task_name);
-                    if seen_ids.contains(&id) {
+                    if !seen_ids.insert(id.clone()) {
                         continue;
                     }
-                    seen_ids.insert(id.clone());
-
-                    let is_enabled = t.state != 1; // 1 is Disabled in Task Scheduler
+                    let is_enabled = t.state != 1;
                     let cmd_str = if t.command.is_empty() { t.task_name.clone() } else { t.command };
                     let impact = calculate_startup_impact(&t.task_name, &cmd_str);
-
                     items.push(StartupItem {
                         id,
                         name: t.task_name,
@@ -1021,6 +1125,30 @@ pub fn scan_startup_items() -> Vec<StartupItem> {
                         impact,
                     });
                 }
+            }
+        }
+    }
+    items
+}
+
+pub fn scan_startup_items() -> Vec<StartupItem> {
+    let (reg_items, folder_items, task_items) = std::thread::scope(|s| {
+        let h1 = s.spawn(scan_startup_registry);
+        let h2 = s.spawn(scan_startup_folders);
+        let h3 = s.spawn(scan_startup_scheduled_tasks);
+        (
+            h1.join().unwrap_or_default(),
+            h2.join().unwrap_or_default(),
+            h3.join().unwrap_or_default(),
+        )
+    });
+
+    let mut items = Vec::with_capacity(reg_items.len() + folder_items.len() + task_items.len());
+    let mut seen_ids = HashSet::new();
+    for batch in [reg_items, folder_items, task_items] {
+        for item in batch {
+            if seen_ids.insert(item.id.clone()) {
+                items.push(item);
             }
         }
     }
@@ -1816,43 +1944,183 @@ pub fn scan_leftovers(app: &InstalledApp, other_apps: &[InstalledApp]) -> Vec<Le
     let targets = build_app_leftover_targets(app, &[]);
     let target_id = build_app_identity(app);
     let other_ids = build_other_app_identities(&target_id, other_apps);
+
+    let worker_count = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .clamp(2, 8)
+        .min(targets.len().max(1));
+
+    let next_idx = std::sync::atomic::AtomicUsize::new(0);
+    let chunks: Vec<Vec<LeftoverTrace>> = std::thread::scope(|s| {
+        let handles: Vec<_> = (0..worker_count)
+            .map(|_| {
+                s.spawn(|| {
+                    let mut local = Vec::new();
+                    loop {
+                        let idx = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if idx >= targets.len() {
+                            break;
+                        }
+                        let (ref t_type, ref p_str) = targets[idx];
+                        let before_len = local.len();
+                        if let Some(trace) = check_target_exists(t_type, p_str, app, &mut local) {
+                            if belongs_to_other_installed_app(&trace, &target_id, &other_ids) {
+                                local.truncate(before_len);
+                            }
+                        }
+                    }
+                    local
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap_or_default()).collect()
+    });
+
     let mut traces = Vec::new();
-    for (t_type, p_str) in &targets {
-        if let Some(trace) = check_target_exists(t_type, p_str, app, &mut traces) {
-            if belongs_to_other_installed_app(&trace, &target_id, &other_ids) {
-                traces.pop();
-            }
-        }
+    for mut chunk in chunks {
+        traces.append(&mut chunk);
     }
     let mut seen = HashSet::new();
     traces.retain(|t| seen.insert(t.path.to_lowercase()));
     traces
 }
 
-pub fn get_folder_size(path: &Path) -> u64 {
-    get_folder_size_limited(path, 0)
+pub fn get_folder_size_seq(path: &Path) -> u64 {
+    get_folder_stats_seq(path, 0, 10).1
 }
 
-fn get_folder_size_limited(path: &Path, depth: usize) -> u64 {
-    if depth > 10 {
-        return 0;
+/// Fast sequential directory traversal returning `(file_count, total_bytes)`.
+pub fn get_folder_stats_seq(path: &Path, depth: usize, max_depth: usize) -> (usize, u64) {
+    if depth > max_depth {
+        return (0, 0);
     }
-    let mut total = 0;
+    let mut files = 0usize;
+    let mut total = 0u64;
     if let Ok(entries) = std::fs::read_dir(path) {
         for entry in entries.flatten() {
-            if let Ok(meta) = entry.metadata() {
-                if meta.is_symlink() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            if ft.is_dir() {
+                let (c, s) = get_folder_stats_seq(&entry.path(), depth + 1, max_depth);
+                files += c;
+                total += s;
+            } else if let Ok(meta) = entry.metadata() {
+                files += 1;
+                total += meta.len();
+            }
+        }
+    }
+    (files, total)
+}
+
+/// Lock-free parallel directory traversal using a shallow work-queue expansion + atomic worker pool.
+pub fn parallel_dir_stats(roots: &[&Path], max_depth: usize) -> (usize, u64) {
+    let mut files = 0usize;
+    let mut total = 0u64;
+    let mut subdirs: Vec<(std::path::PathBuf, usize)> = Vec::new();
+
+    // Expand root level(s) to populate a parallel worklist
+    for &root in roots {
+        if let Ok(entries) = std::fs::read_dir(root) {
+            for entry in entries.flatten() {
+                let Ok(ft) = entry.file_type() else {
+                    continue;
+                };
+                if ft.is_symlink() {
                     continue;
                 }
-                if meta.is_dir() {
-                    total += get_folder_size_limited(&entry.path(), depth + 1);
-                } else {
+                if ft.is_dir() {
+                    if max_depth >= 1 {
+                        subdirs.push((entry.path(), 1));
+                    }
+                } else if let Ok(meta) = entry.metadata() {
+                    files += 1;
                     total += meta.len();
                 }
             }
         }
     }
-    total
+
+    // If few top-level subdirs, expand one more level to improve parallelism on wide trees
+    if subdirs.len() < 8 && max_depth >= 2 {
+        let prev = std::mem::take(&mut subdirs);
+        for (dir, d) in prev {
+            if let Ok(entries) = std::fs::read_dir(&dir) {
+                for entry in entries.flatten() {
+                    let Ok(ft) = entry.file_type() else {
+                        continue;
+                    };
+                    if ft.is_symlink() {
+                        continue;
+                    }
+                    if ft.is_dir() {
+                        subdirs.push((entry.path(), d + 1));
+                    } else if let Ok(meta) = entry.metadata() {
+                        files += 1;
+                        total += meta.len();
+                    }
+                }
+            }
+        }
+    }
+
+    if subdirs.is_empty() {
+        return (files, total);
+    }
+    if subdirs.len() == 1 {
+        let (ref p, d) = subdirs[0];
+        let (c, s) = get_folder_stats_seq(p, d, max_depth);
+        return (files + c, total + s);
+    }
+
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .clamp(2, 8)
+        .min(subdirs.len());
+    let next_idx = std::sync::atomic::AtomicUsize::new(0);
+
+    let (sub_files, sub_bytes) = std::thread::scope(|s| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                s.spawn(|| {
+                    let mut lf = 0usize;
+                    let mut lb = 0u64;
+                    loop {
+                        let idx = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if idx >= subdirs.len() {
+                            break;
+                        }
+                        let (ref p, d) = subdirs[idx];
+                        let (c, sz) = get_folder_stats_seq(p, d, max_depth);
+                        lf += c;
+                        lb += sz;
+                    }
+                    (lf, lb)
+                })
+            })
+            .collect();
+        let mut af = 0usize;
+        let mut ab = 0u64;
+        for h in handles {
+            if let Ok((lf, lb)) = h.join() {
+                af += lf;
+                ab += lb;
+            }
+        }
+        (af, ab)
+    });
+
+    (files + sub_files, total + sub_bytes)
+}
+
+pub fn get_folder_size(path: &Path) -> u64 {
+    parallel_dir_stats(&[path], 10).1
 }
 
 pub fn get_app_drive_letter(app: &InstalledApp) -> char {
@@ -2882,6 +3150,30 @@ pub mod win32_api {
         #[allow(dead_code)]
         pub fn RegDeleteValueW(hKey: HANDLE, lpValueName: *const WCHAR) -> i32;
     }
+
+    pub const FO_DELETE: u32 = 3;
+    pub const FOF_SILENT: u16 = 0x0004;
+    pub const FOF_NOCONFIRMATION: u16 = 0x0010;
+    pub const FOF_ALLOWUNDO: u16 = 0x0040;
+    pub const FOF_NOERRORUI: u16 = 0x0400;
+
+    #[repr(C)]
+    #[allow(non_snake_case)]
+    pub struct SHFILEOPSTRUCTW {
+        pub hwnd: HANDLE,
+        pub wFunc: u32,
+        pub pFrom: *const WCHAR,
+        pub pTo: *const WCHAR,
+        pub fFlags: u16,
+        pub fAnyOperationsAborted: BOOL,
+        pub hNameMappings: *mut c_void,
+        pub lpszProgressTitle: *const WCHAR,
+    }
+
+    #[link(name = "shell32")]
+    extern "system" {
+        pub fn SHFileOperationW(lpFileOp: *mut SHFILEOPSTRUCTW) -> i32;
+    }
 }
 
 #[cfg(windows)]
@@ -3168,15 +3460,168 @@ pub fn find_running_processes_for_app(_app: &InstalledApp) -> Vec<RunningProcess
     Vec::new()
 }
 
+/// Moves a file or directory to the Windows Recycle Bin safely.
+/// Symlinks/junctions return `false` so callers unlink them directly without touching targets.
+#[cfg(windows)]
+pub fn move_path_to_recycle_bin(path: &str) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    use win32_api::*;
+
+    let normalized = path.trim().replace('/', "\\");
+    let clean = normalized.trim_end_matches('\\');
+    if clean.is_empty() {
+        return false;
+    }
+    let p = Path::new(clean);
+    let meta = match std::fs::symlink_metadata(p) {
+        Ok(m) => m,
+        Err(_) => return true, // Already gone
+    };
+    if meta.file_type().is_symlink() {
+        return false;
+    }
+
+    let mut wide_from: Vec<u16> = std::ffi::OsStr::new(clean).encode_wide().collect();
+    wide_from.push(0);
+    wide_from.push(0); // Double null-terminator required by SHFileOperationW
+
+    let mut op = SHFILEOPSTRUCTW {
+        hwnd: std::ptr::null_mut(),
+        wFunc: FO_DELETE,
+        pFrom: wide_from.as_ptr(),
+        pTo: std::ptr::null(),
+        fFlags: FOF_SILENT | FOF_NOCONFIRMATION | FOF_ALLOWUNDO | FOF_NOERRORUI,
+        fAnyOperationsAborted: 0,
+        hNameMappings: std::ptr::null_mut(),
+        lpszProgressTitle: std::ptr::null(),
+    };
+
+    // SAFETY: `wide_from` is double-null-terminated UTF-16 alive across `SHFileOperationW`.
+    let res = unsafe { SHFileOperationW(&mut op) };
+    res == 0 && op.fAnyOperationsAborted == 0 && !p.exists()
+}
+
+#[cfg(not(windows))]
+pub fn move_path_to_recycle_bin(_path: &str) -> bool {
+    false
+}
+
+/// Normalizes a registry path (including `key -> value` forms) for `reg export`.
+pub fn normalize_reg_key_for_export(raw: &str) -> Option<String> {
+    let key_part = raw.split(" -> ").next().unwrap_or(raw).trim().trim_end_matches('\\');
+    if key_part.is_empty() {
+        return None;
+    }
+    if let Some(rest) = key_part.strip_prefix("HKCU\\") {
+        Some(format!("HKEY_CURRENT_USER\\{}", rest))
+    } else if let Some(rest) = key_part.strip_prefix("HKLM\\") {
+        Some(format!("HKEY_LOCAL_MACHINE\\{}", rest))
+    } else if let Some(rest) = key_part.strip_prefix("HKCR\\") {
+        Some(format!("HKEY_CLASSES_ROOT\\{}", rest))
+    } else if let Some(rest) = key_part.strip_prefix("HKU\\") {
+        Some(format!("HKEY_USERS\\{}", rest))
+    } else if key_part.starts_with("HKEY_") {
+        Some(key_part.to_string())
+    } else {
+        None
+    }
+}
+
+/// Exports registry keys about to be deleted into `logs/backups/<app>_<timestamp>/*.reg`.
+pub fn backup_registry_traces(
+    app_name: &str,
+    traces: &[LeftoverTrace],
+    extra_reg_paths: &[String],
+) -> Option<std::path::PathBuf> {
+    let mut keys: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+
+    for t in traces.iter().filter(|t| t.trace_type == "registry_key") {
+        if let Some(full) = normalize_reg_key_for_export(&t.path) {
+            if seen.insert(full.to_ascii_lowercase()) {
+                keys.push(full);
+            }
+        }
+    }
+    for extra in extra_reg_paths {
+        if let Some(full) = normalize_reg_key_for_export(extra) {
+            if seen.insert(full.to_ascii_lowercase()) {
+                keys.push(full);
+            }
+        }
+    }
+
+    if keys.is_empty() {
+        return None;
+    }
+
+    let base_dir = if let Ok(mut base) = std::env::current_exe() {
+        base.pop();
+        base.join("logs").join("backups")
+    } else {
+        std::path::PathBuf::from("logs").join("backups")
+    };
+    let safe_title: String = app_name
+        .chars()
+        .filter(|c| c.is_alphanumeric() || *c == '_' || *c == '-')
+        .collect();
+    let folder_name = format!(
+        "{}_{}",
+        if safe_title.is_empty() { "app" } else { &safe_title },
+        chrono::Local::now().format("%Y%m%d_%H%M%S")
+    );
+    let backup_dir = base_dir.join(folder_name);
+    if std::fs::create_dir_all(&backup_dir).is_err() {
+        return None;
+    }
+
+    let mut index_lines = Vec::new();
+    let mut exported = 0usize;
+    for (idx, reg_key) in keys.iter().enumerate() {
+        let file_name = format!("{:03}.reg", idx + 1);
+        let out_path = backup_dir.join(&file_name);
+        let mut cmd = Command::new("reg");
+        #[cfg(windows)]
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        let ok = cmd
+            .args(["export", reg_key, &out_path.to_string_lossy(), "/y"])
+            .output()
+            .map(|o| o.status.success() && out_path.exists())
+            .unwrap_or(false);
+        if ok {
+            exported += 1;
+            index_lines.push(format!("{} -> {}", file_name, reg_key));
+        }
+    }
+
+    if exported == 0 {
+        let _ = std::fs::remove_dir(&backup_dir);
+        return None;
+    }
+    let _ = std::fs::write(backup_dir.join("index.txt"), index_lines.join("\r\n"));
+    Some(backup_dir)
+}
+
 /// Deletes a leftover trace item.
 /// Returns (success_or_scheduled: bool, scheduled_for_reboot: bool).
 pub fn delete_trace(trace: &LeftoverTrace) -> (bool, bool) {
+    delete_trace_with_options(trace, false)
+}
+
+/// Deletes a leftover trace item, optionally moving files/folders to the Windows Recycle Bin first.
+pub fn delete_trace_with_options(trace: &LeftoverTrace, use_recycle_bin: bool) -> (bool, bool) {
     if trace.trace_type == "folder" {
         let p = Path::new(&trace.path);
+        if use_recycle_bin && move_path_to_recycle_bin(&trace.path) {
+            return (true, false);
+        }
         fast_delete_folder(p, &trace.path)
     } else if trace.trace_type == "file" {
         let p = Path::new(&trace.path);
         if !p.exists() {
+            return (true, false);
+        }
+        if use_recycle_bin && move_path_to_recycle_bin(&trace.path) {
             return (true, false);
         }
         if std::fs::remove_file(p).is_ok() {
@@ -4241,6 +4686,44 @@ Antigravity 2.19.1                                           Google.Antigravity 
     }
 
     #[test]
+    fn test_normalize_reg_key_for_export_and_xml_escape() {
+        assert_eq!(
+            normalize_reg_key_for_export(r"HKCU\Software\TestApp -> RunValue"),
+            Some(r"HKEY_CURRENT_USER\Software\TestApp".to_string())
+        );
+        assert_eq!(
+            normalize_reg_key_for_export(r"HKLM\SOFTWARE\Vendor\"),
+            Some(r"HKEY_LOCAL_MACHINE\SOFTWARE\Vendor".to_string())
+        );
+        assert_eq!(normalize_reg_key_for_export("   "), None);
+
+        let traces = vec![
+            LeftoverTrace {
+                id: "1".to_string(),
+                app_id: "a".to_string(),
+                trace_type: "file".to_string(),
+                path: r#"C:\Test & <Demo>\app.cfg"#.to_string(),
+                size_bytes: 42,
+                confidence: 100,
+                selected: true,
+            },
+            LeftoverTrace {
+                id: "2".to_string(),
+                app_id: "a".to_string(),
+                trace_type: "registry_key".to_string(),
+                path: r#"HKCU\Software\"Demo" & Co"#.to_string(),
+                size_bytes: 0,
+                confidence: 100,
+                selected: true,
+            },
+        ];
+        let xml = generate_traces_xml(r#"App & "1""#, &traces);
+        assert!(xml.contains(r#"application="App &amp; &quot;1&quot;""#));
+        assert!(xml.contains(r#"C:\Test &amp; &lt;Demo&gt;\app.cfg"#));
+        assert!(xml.contains(r#"HKCU\Software\&quot;Demo&quot; &amp; Co"#));
+    }
+
+    #[test]
     fn test_delete_dir_contents_safe_preserves_target_and_cleans_dir() {
         let base = std::env::temp_dir().join(format!("purgecraft_safe_del_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
@@ -4375,6 +4858,7 @@ pub enum DeleteProgressMsg {
         log_path: std::path::PathBuf,
         log_content: String,
         scheduled_reboot_items: Vec<String>,
+        backup_dir: Option<std::path::PathBuf>,
     },
 }
 
@@ -4472,7 +4956,9 @@ pub fn spawn_scan_leftovers_stream(
 pub fn spawn_delete_leftovers_stream(
     app_name: String,
     traces: Vec<LeftoverTrace>,
-    uninstall_reg_path: Option<String>,
+    uninstall_reg_paths: Vec<String>,
+    use_recycle_bin: bool,
+    backup_registry: bool,
 ) -> std::sync::mpsc::Receiver<DeleteProgressMsg> {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
@@ -4480,6 +4966,16 @@ pub fn spawn_delete_leftovers_stream(
         let mut deleted_count = 0;
         let mut bytes_freed = 0;
         let mut scheduled_reboot_items = Vec::new();
+
+        let backup_dir = if backup_registry {
+            backup_registry_traces(&app_name, &traces, &uninstall_reg_paths)
+        } else {
+            None
+        };
+        if let Some(ref bdir) = backup_dir {
+            let time_str = chrono::Local::now().format("%Y-%m-%d - %H:%M:%S").to_string();
+            log_lines.push(format!("{} [BACKUP] Registry exported to {}", time_str, bdir.display()));
+        }
 
         // Track already removed folders and registry keys to skip thousands of child entries instantly
         let mut deleted_folders: Vec<String> = Vec::new();
@@ -4533,7 +5029,7 @@ pub fn spawn_delete_leftovers_stream(
             let (success, scheduled_reboot) = if already_handled {
                 (true, false)
             } else {
-                let res = delete_trace(trace);
+                let res = delete_trace_with_options(trace, use_recycle_bin);
                 if res.0 && !res.1 {
                     if trace.trace_type == "folder" {
                         let mut f = norm.clone();
@@ -4577,8 +5073,8 @@ pub fn spawn_delete_leftovers_stream(
             }
         }
 
-        // Clean registry uninstall key if specified
-        if let Some(ref reg_p) = uninstall_reg_path {
+        // Clean registry uninstall keys if specified (supports both single and batch targets)
+        for reg_p in &uninstall_reg_paths {
             if !reg_p.is_empty() {
                 let time_str = chrono::Local::now().format("%Y-%m-%d - %H:%M:%S").to_string();
                 let _ = delete_registry_key_by_path(reg_p);
@@ -4609,25 +5105,43 @@ pub fn spawn_delete_leftovers_stream(
             log_path,
             log_content,
             scheduled_reboot_items,
+            backup_dir,
         });
     });
     rx
 }
 
-pub fn export_traces_to_xml(app_name: &str, traces: &[LeftoverTrace]) -> Result<std::path::PathBuf, String> {
+pub fn generate_traces_xml(app_name: &str, traces: &[LeftoverTrace]) -> String {
     let mut xml = String::from("<?xml version=\"1.0\" encoding=\"utf-8\"?>\n");
-    xml.push_str(&format!("<UninstallToolLog application=\"{}\" date=\"{}\">\n", app_name, chrono::Local::now().format("%Y-%m-%d %H:%M:%S")));
+    xml.push_str(&format!(
+        "<UninstallToolLog application=\"{}\" date=\"{}\">\n",
+        crate::types::xml_escape(app_name),
+        chrono::Local::now().format("%Y-%m-%d %H:%M:%S")
+    ));
     xml.push_str("  <FileSystem>\n");
     for t in traces.iter().filter(|t| t.trace_type != "registry_key") {
-        xml.push_str(&format!("    <Item path=\"{}\" size_bytes=\"{}\" />\n", t.path, t.size_bytes));
+        xml.push_str(&format!(
+            "    <Item path=\"{}\" type=\"{}\" size_bytes=\"{}\" />\n",
+            crate::types::xml_escape(&t.path),
+            crate::types::xml_escape(&t.trace_type),
+            t.size_bytes
+        ));
     }
     xml.push_str("  </FileSystem>\n");
     xml.push_str("  <Registry>\n");
     for t in traces.iter().filter(|t| t.trace_type == "registry_key") {
-        xml.push_str(&format!("    <Item path=\"{}\" />\n", t.path));
+        xml.push_str(&format!(
+            "    <Item path=\"{}\" />\n",
+            crate::types::xml_escape(&t.path)
+        ));
     }
     xml.push_str("  </Registry>\n");
     xml.push_str("</UninstallToolLog>\n");
+    xml
+}
+
+pub fn export_traces_to_xml(app_name: &str, traces: &[LeftoverTrace]) -> Result<std::path::PathBuf, String> {
+    let xml = generate_traces_xml(app_name, traces);
 
     let export_dir = if let Ok(mut base) = std::env::current_exe() {
         base.pop();

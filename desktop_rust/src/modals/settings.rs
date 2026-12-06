@@ -131,6 +131,8 @@ pub fn render_settings_modal(app: &mut PurgeCraftApp, ctx: &egui::Context) {
                                 autoupdater::check_for_updates_async(
                                     app.temp_settings.github_repo.clone(),
                                     env!("CARGO_PKG_VERSION").to_string(),
+                                    app.temp_settings.check_beta,
+                                    lang,
                                     app.update_tx.clone(),
                                 );
                                 app.update_modal_open = true;
@@ -299,6 +301,17 @@ pub fn render_settings_modal(app: &mut PurgeCraftApp, ctx: &egui::Context) {
                                 ui.selectable_value(&mut app.temp_settings.wizard_auto_start, "ask".to_string(), crate::i18n::t(lang, "Спрашивать перед запуском", "Ask before launch"));
                                 ui.selectable_value(&mut app.temp_settings.wizard_auto_start, "never".to_string(), crate::i18n::t(lang, "Никогда", "Never"));
                             });
+
+                        ui.add_space(10.0);
+                        ui.label(RichText::new(crate::i18n::t(lang, "Безопасность удаления:", "Removal Safety:")).strong());
+                        ui.checkbox(
+                            &mut app.temp_settings.use_recycle_bin,
+                            crate::i18n::t(lang, "Перемещать удаляемые файлы и папки в Корзину", "Move deleted files and folders to Recycle Bin"),
+                        );
+                        ui.checkbox(
+                            &mut app.temp_settings.backup_registry,
+                            crate::i18n::t(lang, "Создавать .reg резервную копию ключей реестра перед удалением", "Create .reg backup of registry keys before deletion"),
+                        );
                     }
                 }
             });

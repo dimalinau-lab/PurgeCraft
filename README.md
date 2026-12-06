@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="desktop_rust/icon.png" alt="PurgeCraft Logo" width="96" height="96" />
+<img src="icon.png" alt="PurgeCraft Logo" width="96" height="96" />
 
 # PurgeCraft
 
@@ -21,36 +21,39 @@
 <a name="english"></a>
 ## English
 
-A ground-up, clean-room, open-source reimagining of legendary tools like CrystalIdea Uninstall Tool, written entirely in native Rust.
+A ground-up, clean-room, open-source reimagining of classic Windows uninstallers, written entirely in native Rust.
 
-4-step residual trace wizard, batch and forced uninstallation, real-time install tracker, deep multi-library Steam and Epic Games discovery, GPU shader cleaner, and PATH sanitizer — all packed into a blazing-fast, offline-first desktop application with zero Electron bloat, zero telemetry, and sub-millisecond registry access.
+4-step residual trace wizard with Recycle Bin and automatic `.reg` backups, batch and forced uninstallation, real-time install tracker with built-in XML viewer, multi-drive Steam and Epic Games discovery, disk Treemap, Windows Services manager, GPU shader cleaner, and PATH sanitizer — packed into a single offline-first binary with zero Electron bloat and zero telemetry.
 
 ### Why PurgeCraft?
 
 Most modern system utilities are either bloated web wrappers (Electron) that consume gigabytes of RAM or closed-source shareware loaded with background telemetry, subscriptions, and trial limits.
 
-PurgeCraft is engineered in pure Rust directly against Windows Win32 APIs, offering instant startup, microsecond system response, and complete transparency.
+PurgeCraft is engineered in pure Rust directly against Windows Win32 APIs, offering instant startup, sub-millisecond in-memory search, and full transparency.
 
 ### Core Features
 
-- **Lightning-Fast Registry Cleaner:** Powered by native Win32 `RegDeleteTreeW` to recursively delete deep subkeys and value trees in `< 1ms` with zero shell freezing.
-- **Deep Gaming Library Discovery:** Native parser for multi-drive Steam libraries (`libraryfolders.vdf`, `appmanifest_<id>.acf`) and Epic Games manifests. Correctly identifies actual game common directories and true `SizeOnDisk` rather than desktop icon cache folders.
-- **Universal Software Management:** Unified catalog covering 64-bit and 32-bit Win32 desktop applications, Windows Store (UWP / AppX) packages, and standalone Portable executables.
-- **4-Step Residual Leftovers Wizard:** Exhaustive residual file and registry audit across Program Files, AppData, Local, Roaming, ProgramData, and registry hives. Features parent-first sorting, instant child pruning, and automatic delayed removal on reboot (`MoveFileExW`) for locked files.
-- **GPU Shader Cache Cleaner:** Scans and purges compiled graphics shader caches across NVIDIA (`DXCache`, `GLCache`, `NV_Cache`), AMD (`DxCache`), DirectX Shader Cache, and Vulkan pipelines to reclaim disk space and eliminate game stuttering.
-- **Environment PATH Sanitizer:** Inspects both System and User `PATH` environment variables, highlighting dead references and redundant duplicates with one-click healing.
-- **Runtime Duplicate Analyzer:** Groups Microsoft Visual C++ Redistributable families and Java Runtimes to easily identify and eliminate outdated duplicate versions.
-- **Winget Integration:** Seamlessly integrates with Windows Package Manager (Winget CLI) for quiet headless uninstalls and official software update checks.
-- **Install Tracker:** Performs byte-accurate system snapshots before and after running installers to track every created file and registry key for 100% complete future uninstallation.
-- **Engineered Native GUI:** Built with hardware-accelerated `egui 0.30` featuring custom DPI text scaling, true graphite dark and crisp light themes, and real executable `.ico` extraction.
+- **Lightning-Fast Registry Cleaner & Safety Backups:** Powered by native Win32 `RegDeleteTreeW` (`< 1ms`), automatic `.reg` backups in `logs/backups/`, Windows Recycle Bin support (`SHFileOperationW`), and delayed removal on reboot (`MoveFileExW`).
+- **Deep Gaming Library Discovery:** Native parser for multi-drive Steam libraries (`libraryfolders.vdf`, `appmanifest_<id>.acf`) and Epic Games manifests, excluding icon cache false positives.
+- **Universal Software Management & Disk Treemap:** Unified catalog covering Win32 (64/32-bit), Windows Store (UWP / AppX), and Portable executables, with drive filtering, related-component detection, and a visual Bento disk space Treemap.
+- **Startup Manager & Impact Benchmark:** Inspects Registry (`Run`/`RunOnce`), Start Menu, and Windows Task Scheduler with startup impact rating, one-click toggle, add dialog, and confirmed deletion.
+- **Install Tracker & Built-in XML Viewer:** Captures pre/post installation snapshots, supports multi-entry or custom binding, manages `traced_apps.json`, and provides an in-app XML viewer with clipboard copy and export.
+- **System Cleaners & Developer Tools:** Deep System Cleaner, Dev Caches Cleaner, GPU Shader Cache Cleaner (NVIDIA/AMD/DirectX/Vulkan), Environment PATH Sanitizer, Runtime Duplicate Analyzer (VC++/Java/.NET), Windows Services manager, and Winget CLI integration.
+- **Verified Self-Updater & Bilingual UI:** Supports stable and beta GitHub Releases with FIPS 180-4 SHA-256 verification against `SHA256SUMS.txt`, detachable OS windows, RU/EN live language switching, and Dark/Light/System themes.
 
 ### Keyboard Shortcuts
 
 | Shortcut | Description |
 |---|---|
-| `F5` | Refresh installed software list |
-| `Ctrl + F` | Jump focus to search bar |
-| `Escape` | Clear current search query |
+| `F5` | Refresh installed software, startup, and portable lists |
+| `Ctrl + F` | Focus search bar |
+| `Ctrl + 1` | Switch to Uninstaller list view |
+| `Ctrl + 2` | Switch to Disk Treemap view |
+| `Ctrl + 3` | Switch to Startup Manager tab |
+| `Ctrl + 4` | Open Install Tracker |
+| `Ctrl + ,` | Open Settings |
+| `Delete` | Uninstall selected application |
+| `Escape` | Close open modals or clear search query |
 
 ### Build from Source
 
@@ -59,7 +62,7 @@ PurgeCraft is engineered in pure Rust directly against Windows Win32 APIs, offer
 - Rust 1.80+ (`stable-x86_64-pc-windows-msvc`)
 
 ```bash
-git clone https://github.com/your-username/PurgeCraft.git
+git clone https://github.com/dimalinau-lab/PurgeCraft.git
 cd PurgeCraft
 cargo build --release --bin purgecraft --manifest-path desktop_rust/Cargo.toml
 ```
@@ -72,36 +75,39 @@ The compiled standalone executable will be located at:
 <a name="русский"></a>
 ## Русский
 
-Полностью переработанная и созданная с нуля в «чистой комнате» версия легендарного Uninstall Tool с открытым исходным кодом, написанная целиком на нативном Rust.
+Созданная с нуля в «чистой комнате» альтернатива классическим деинсталляторам Windows с открытым исходным кодом, написанная целиком на нативном Rust.
 
-4-этапный мастер поиска остатков, пакетная и принудительная деинсталляция, монитор установки (Install Tracker), сканирование игр Steam на любых дисках, очистка шейдеров GPU и санитайзер системного PATH — в легковесном, полностью автономном приложении без веб-оболочек, без телеметрии и без скрытых подписок.
+4-этапный мастер удаления остатков с поддержкой Корзины и автоматических `.reg`-бэкапов, пакетное и принудительное удаление, монитор установки (Install Tracker) со встроенным просмотрщиком XML, сканер игр Steam и Epic на всех дисках, Treemap диска, менеджер служб Windows, очистка шейдеров GPU и санитайзер PATH — в одном автономном бинарнике без Electron и телеметрии.
 
 ### Почему PurgeCraft?
 
-Большинство современных утилит для очистки системы превратились либо в неповоротливые веб-приложения на Electron, пожирающие гигабайты оперативной памяти, либо в проприетарные платные комбайны со встроенной рекламой и навязчивыми фоновыми службами.
+Большинство современных утилит превратились либо в тяжёлые веб-оболочки на Electron, либо в платные комбайны с триалами, рекламой и фоновыми службами.
 
-PurgeCraft возвращает классический подход: 100% нативный код на Rust, прямое обращение к Win32 API и реестру Windows, мгновенный запуск за доли секунды и прозрачность открытого исходного кода.
+PurgeCraft написан на чистом Rust с прямым использованием Win32 API: мгновенный старт, фильтрация списка менее чем за миллисекунду и полная прозрачность исходного кода.
 
 ### Основные возможности
 
-- **Молниеносная зачистка реестра:** Нативный Win32 API вызов `RegDeleteTreeW` рекурсивно удаляет любые разветвленные ветки и ключи менее чем за `1 мс` без подвисаний и всплывающих окон командной строки.
-- **Глубокий парсер библиотек Steam и Epic:** Сканирование библиотек Steam на всех физических дисках (`libraryfolders.vdf`, `appmanifest_<id>.acf`) и манифестов Epic Games. Точное определение реальной папки игры и размера на диске (`SizeOnDisk`), исключая путаницу с папками кэша иконок.
-- **Полный учет установленного ПО:** Единый список для классических программ Win32 (x64 / x86), приложений Магазина Windows (UWP / AppX) и Portable-программ.
-- **4-этапный Мастер удаления остатков:** Глубокий аудит файловой системы (Program Files, AppData, Local, Roaming, ProgramData) и веток реестра (HKLM/HKCU/WOW6432Node). Иерархическая фильтрация и гарантированное удаление заблокированных файлов при перезагрузке (`MoveFileExW`).
-- **Очистка кэша шейдеров GPU:** Очистка кэша шейдеров NVIDIA (`DXCache`, `GLCache`), AMD (`DxCache`), системного кэша DirectX и конвейеров Vulkan для освобождения диска и устранения микрофризов в играх.
-- **Санитайзер переменных PATH:** Проверка системной и пользовательской переменной `PATH`, выявление несуществующих каталогов и дубликатов с исправлением в один клик.
-- **Анализатор дубликатов VC++ и Java:** Автоматическая группировка библиотек Microsoft Visual C++ и сред Java для наглядного выявления и удаления устаревших версий.
-- **Интеграция с Winget:** Поддержка Windows Package Manager (Winget CLI) для тихой деинсталляции и проверки доступных официальных обновлений.
-- **Монитор установки (Install Tracker):** Создание побайтового снимка системы до и после инсталляции программы для гарантированного 100% чистого удаления в будущем.
-- **Эргономичный нативный интерфейс:** Аппаратно-ускоренный интерфейс на `egui 0.30`, нейтральная графитовая темная и светлая темы, плавное масштабирование шрифтов и извлечение оригинальных иконок `.ico`.
+- **Молниеносная зачистка и защита от ошибок:** Win32 `RegDeleteTreeW` (`< 1 мс`), автоматический экспорт `.reg`-бэкапов в `logs/backups/`, перемещение файлов в Корзину (`SHFileOperationW`) и отложенное удаление заблокированных файлов при перезагрузке (`MoveFileExW`).
+- **Парсер библиотек Steam и Epic Games:** Сканирование библиотек Steam на всех дисках (`libraryfolders.vdf`, `appmanifest_<id>.acf`) и манифестов Epic Games без ложных срабатываний на кэш иконок.
+- **Полный учёт ПО и Treemap диска:** Единый список для Win32 (64/32-бит), Windows Store (UWP / AppX) и Portable-программ, фильтр по дискам, поиск связанных компонентов и визуальный Bento-анализ дискового пространства.
+- **Менеджер автозагрузки:** Реестр (`Run`/`RunOnce`), Меню Пуск и Планировщик задач Windows с оценкой влияния на старт, переключением, добавлением и подтверждением удаления.
+- **Монитор установки и просмотрщик XML:** Снимки системы до/после инсталляции, привязка нескольких или кастомных записей, менеджер базы `traced_apps.json` и встроенный просмотрщик XML с копированием в буфер и сохранением.
+- **Системная очистка и инструменты:** Очистка системного мусора и кэшей разработки, очистка шейдеров GPU (NVIDIA/AMD/DirectX/Vulkan), санитайзер `PATH`, анализатор дубликатов VC++/Java/.NET, менеджер служб Windows и интеграция с Winget CLI.
+- **Автообновление с SHA-256 и RU/EN интерфейс:** Проверка стабильных и бета-релизов GitHub со сверкой SHA-256 по `SHA256SUMS.txt`, выносимые окна, мгновенное переключение русского/английского языков и светлая/тёмная/системная темы.
 
 ### Горячие клавиши
 
 | Хоткей | Действие |
 |---|---|
-| `F5` | Обновить список установленных программ |
+| `F5` | Обновить список программ, автозагрузки и portable-приложений |
 | `Ctrl + F` | Переместить фокус в поле поиска |
-| `Escape` | Очистить строку поиска |
+| `Ctrl + 1` | Переключиться на список программ |
+| `Ctrl + 2` | Переключиться на Treemap диска |
+| `Ctrl + 3` | Переключиться на вкладку автозагрузки |
+| `Ctrl + 4` | Открыть монитор установки (Install Tracker) |
+| `Ctrl + ,` | Открыть настройки |
+| `Delete` | Деинсталлировать выбранную программу |
+| `Escape` | Закрыть модальные окна или очистить строку поиска |
 
 ### Сборка из исходников
 
@@ -110,7 +116,7 @@ PurgeCraft возвращает классический подход: 100% на
 - Rust 1.80+ (`stable-x86_64-pc-windows-msvc`)
 
 ```bash
-git clone https://github.com/your-username/PurgeCraft.git
+git clone https://github.com/dimalinau-lab/PurgeCraft.git
 cd PurgeCraft
 cargo build --release --bin purgecraft --manifest-path desktop_rust/Cargo.toml
 ```

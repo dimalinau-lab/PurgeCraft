@@ -27,6 +27,8 @@ use crate::tabs;
 use crate::modals;
 
 pub type WingetTaskMsg = (Result<String, String>, Option<Vec<WingetAppItem>>);
+pub type Win32ScanMsg = (Vec<InstalledApp>, usize, Vec<TracedApp>);
+pub type TreemapCacheKey = (u64, AppCategory, Option<char>, String);
 
 #[derive(PartialEq, Clone)]
 pub struct AppFilterKey {
@@ -61,8 +63,15 @@ pub struct PurgeCraftApp {
     pub sort_column: SortColumn,
     pub sort_order: SortOrder,
 
-    // Real App Icon texture cache
+    // Real App Icon texture cache & async worker
     pub icon_textures: HashMap<String, Option<egui::TextureHandle>>,
+    pub icon_requested: HashSet<String>,
+    pub icon_req_tx: std::sync::mpsc::Sender<(String, String)>,
+    pub icon_res_rx: std::sync::mpsc::Receiver<(String, Option<egui::ColorImage>)>,
+    pub win32_rx: Option<std::sync::mpsc::Receiver<Win32ScanMsg>>,
+    pub pending_clean_path: Option<String>,
+    pub treemap_cache_key: Option<TreemapCacheKey>,
+    pub cached_treemap_apps: Vec<(usize, u64)>,
 
     // Batch operations
     pub batch_selected: HashSet<String>, // set of app.id
@@ -70,6 +79,7 @@ pub struct PurgeCraftApp {
     pub batch_queue_apps: Vec<InstalledApp>,
     pub batch_queue_idx: usize,
     pub batch_queue_statuses: Vec<String>,
+    pub batch_queue_child: Option<std::process::Child>,
     pub batch_force_open: bool,
     pub batch_force_apps: Vec<InstalledApp>,
 
@@ -78,6 +88,7 @@ pub struct PurgeCraftApp {
     pub wizard_phase: WizardPhase,
     pub wizard_app_title: String,
     pub wizard_target_app: Option<InstalledApp>,
+    pub wizard_extra_apps: Vec<InstalledApp>,
     pub wizard_scan_current_path: String,
     pub wizard_scan_progress: f32,
     pub wizard_scan_rx: Option<std::sync::mpsc::Receiver<ScanProgressMsg>>,
@@ -86,8 +97,11 @@ pub struct PurgeCraftApp {
     pub wizard_delete_rx: Option<std::sync::mpsc::Receiver<DeleteProgressMsg>>,
     pub wizard_last_log_path: Option<std::path::PathBuf>,
     pub wizard_last_log_content: String,
+    pub wizard_last_backup_dir: Option<std::path::PathBuf>,
     pub wizard_xml_status: Option<String>,
     pub wizard_report: Option<String>,
+    pub wizard_ask_open: bool,
+    pub wizard_ask_app: Option<InstalledApp>,
 
     // Uninstaller Execution & Waiting
     pub uninstall_confirm_open: bool,
@@ -111,6 +125,33 @@ pub struct PurgeCraftApp {
 
     // New Apps Notification
     pub new_apps_count: usize,
+    pub recent_popup_open: bool,
+
+    // Related / Dependent Apps (S18/S19)
+    pub related_apps_open: bool,
+    pub related_apps_primary: Option<InstalledApp>,
+    pub related_apps_matches: Vec<InstalledApp>,
+
+    // XML Viewer (S17) & Traced Manager
+    pub xml_viewer_open: bool,
+    pub xml_viewer_title: String,
+    pub xml_viewer_content: String,
+    pub xml_viewer_copied: bool,
+    pub traced_manager_open: bool,
+
+    // Post-tracker binding (S15/S16)
+    pub tracker_post_open: bool,
+    pub tracker_post_candidates: Vec<InstalledApp>,
+    pub tracker_post_selected_idx: usize,
+    pub tracker_post_custom_name: String,
+    pub tracker_post_use_custom: bool,
+
+    // Control Panel self-uninstall (--uninstall)
+    pub self_uninstall_open: bool,
+
+    // Startup entry delete confirmation
+    pub startup_delete_confirm_open: bool,
+    pub startup_delete_target: Option<StartupItem>,
 
     // Remove entry confirm
     pub remove_entry_confirm_open: bool,
@@ -227,14 +268,29 @@ pub struct PurgeCraftApp {
 
 impl Default for PurgeCraftApp {
     fn default() -> Self {
-        let mut apps = scan_win32_apps();
-        let new_apps_count = apply_known_apps(&mut apps);
-        let total_size: u64 = apps.iter().map(|a| a.size_bytes).sum();
-        let size_str = format_size(total_size);
-        let count = apps.len();
+        let settings = load_settings();
+        let temp_settings = settings.clone();
+        let dark_mode = resolve_dark_mode(&settings.theme_mode);
+        let init_lang = if settings.language.to_ascii_lowercase().contains("english") {
+            crate::i18n::Language::English
+        } else {
+            crate::i18n::Language::Russian
+        };
 
         let (size_tx, size_rx) = std::sync::mpsc::channel();
-        spawn_size_calculator(&apps, size_tx.clone());
+        let (win32_tx, win32_rx) = std::sync::mpsc::channel();
+        let (portable_tx, portable_rx) = std::sync::mpsc::channel();
+        let s_tx_win32 = size_tx.clone();
+        std::thread::spawn(move || {
+            let mut apps = scan_win32_apps();
+            let new_apps_count = apply_known_apps(&mut apps);
+            let traced_apps = load_traced_apps();
+            spawn_size_calculator(&apps, s_tx_win32);
+            let apps_snap = apps.clone();
+            let _ = win32_tx.send((apps, new_apps_count, traced_apps));
+            let portables = scan_portable_apps(&[], &apps_snap);
+            let _ = portable_tx.send(portables);
+        });
 
         let (uwp_tx, uwp_rx) = std::sync::mpsc::channel();
         let u_tx = uwp_tx.clone();
@@ -251,23 +307,25 @@ impl Default for PurgeCraftApp {
             let _ = startup_tx.send(startup);
         });
 
-        let (portable_tx, portable_rx) = std::sync::mpsc::channel();
-        let apps_snap = apps.clone();
+        // Background icon extraction worker (keeps UI scroll 100% stutter-free)
+        let (icon_req_tx, icon_req_rx) = std::sync::mpsc::channel::<(String, String)>();
+        let (icon_res_tx, icon_res_rx) = std::sync::mpsc::channel::<(String, Option<egui::ColorImage>)>();
         std::thread::spawn(move || {
-            let portables = scan_portable_apps(&[], &apps_snap);
-            let _ = portable_tx.send(portables);
+            while let Ok((id, raw_icon)) = icon_req_rx.recv() {
+                let img = crate::icons::extract_app_icon(&raw_icon);
+                if icon_res_tx.send((id, img)).is_err() {
+                    break;
+                }
+            }
         });
-
-        let traced_apps = load_traced_apps();
-        let settings = load_settings();
-        let temp_settings = settings.clone();
-        let dark_mode = resolve_dark_mode(&settings.theme_mode);
 
         let (update_tx, update_rx) = std::sync::mpsc::channel();
         if settings.check_updates {
             autoupdater::check_for_updates_async(
                 settings.github_repo.clone(),
                 env!("CARGO_PKG_VERSION").to_string(),
+                settings.check_beta,
+                init_lang,
                 update_tx.clone(),
             );
         }
@@ -278,15 +336,22 @@ impl Default for PurgeCraftApp {
             category: AppCategory::All,
             drive_filter: None,
             startup_filter: StartupFilter::All,
-            apps,
+            apps: Vec::new(),
             startup_items: Vec::new(),
-            selected_app_idx: if count > 0 { Some(0) } else { None },
+            selected_app_idx: None,
             search_query: String::new(),
-            status_msg: format!("{} программ, {}", count, size_str),
+            status_msg: crate::i18n::t(init_lang, "Сканирование установленных программ...", "Scanning installed applications...").to_string(),
             dark_mode,
             sort_column: SortColumn::Name,
             sort_order: SortOrder::Ascending,
             icon_textures: HashMap::new(),
+            icon_requested: HashSet::new(),
+            icon_req_tx,
+            icon_res_rx,
+            win32_rx: Some(win32_rx),
+            pending_clean_path: None,
+            treemap_cache_key: None,
+            cached_treemap_apps: Vec::new(),
             size_rx,
             size_tx,
             uwp_rx,
@@ -296,12 +361,14 @@ impl Default for PurgeCraftApp {
             batch_queue_apps: Vec::new(),
             batch_queue_idx: 0,
             batch_queue_statuses: Vec::new(),
+            batch_queue_child: None,
             batch_force_open: false,
             batch_force_apps: Vec::new(),
             wizard_open: false,
             wizard_phase: WizardPhase::Scanning,
             wizard_app_title: String::new(),
             wizard_target_app: None,
+            wizard_extra_apps: Vec::new(),
             wizard_scan_current_path: String::new(),
             wizard_scan_progress: 0.0,
             wizard_scan_rx: None,
@@ -310,8 +377,11 @@ impl Default for PurgeCraftApp {
             wizard_delete_rx: None,
             wizard_last_log_path: None,
             wizard_last_log_content: String::new(),
+            wizard_last_backup_dir: None,
             wizard_xml_status: None,
             wizard_report: None,
+            wizard_ask_open: false,
+            wizard_ask_app: None,
             uninstall_confirm_open: false,
             uninstall_target_app: None,
             uninstall_waiting_open: false,
@@ -324,7 +394,24 @@ impl Default for PurgeCraftApp {
             running_processes_target_app: None,
             delayed_removal_modal_open: false,
             delayed_removal_files: Vec::new(),
-            new_apps_count,
+            new_apps_count: 0,
+            recent_popup_open: false,
+            related_apps_open: false,
+            related_apps_primary: None,
+            related_apps_matches: Vec::new(),
+            xml_viewer_open: false,
+            xml_viewer_title: String::new(),
+            xml_viewer_content: String::new(),
+            xml_viewer_copied: false,
+            traced_manager_open: false,
+            tracker_post_open: false,
+            tracker_post_candidates: Vec::new(),
+            tracker_post_selected_idx: 0,
+            tracker_post_custom_name: String::new(),
+            tracker_post_use_custom: false,
+            self_uninstall_open: false,
+            startup_delete_confirm_open: false,
+            startup_delete_target: None,
             remove_entry_confirm_open: false,
             remove_entry_confirm_app: None,
             focus_search_requested: false,
@@ -340,7 +427,7 @@ impl Default for PurgeCraftApp {
             tracker_app_name: String::new(),
             tracker_snapshot_before: None,
             tracker_traces: Vec::new(),
-            traced_apps,
+            traced_apps: Vec::new(),
             tracker_live_log: std::collections::VecDeque::new(),
             tracker_rx: None,
             tracker_stop_tx: None,
@@ -389,7 +476,7 @@ impl Default for PurgeCraftApp {
             services_msg: None,
             startup_rx: Some(startup_rx),
             portable_rx: Some(portable_rx),
-            is_refreshing: false,
+            is_refreshing: true,
             recently_uninstalled: HashSet::new(),
             update_status: autoupdater::UpdateStatus::Idle,
             update_rx,
@@ -429,22 +516,20 @@ pub fn filter_and_sort_app_indices(apps: &[InstalledApp], key: &AppFilterKey) ->
                     return false;
                 }
             }
-            if hide_updates {
-                let name_low = a.name.to_lowercase();
-                if a.name.starts_with("KB")
-                    || name_low.contains("hotfix")
-                    || name_low.contains("update for")
-                    || name_low.contains("обновление для")
-                {
-                    return false;
-                }
+            if hide_updates
+                && (a.name.starts_with("KB")
+                    || crate::types::contains_ignore_case_fast(&a.name, "hotfix")
+                    || crate::types::contains_ignore_case_fast(&a.name, "update for")
+                    || crate::types::contains_ignore_case_fast(&a.name, "обновление для"))
+            {
+                return false;
             }
             if q.is_empty() {
                 true
             } else {
-                a.name.to_lowercase().contains(q)
-                    || a.publisher.to_lowercase().contains(q)
-                    || a.source_badge.to_lowercase().contains(q)
+                crate::types::contains_ignore_case_fast(&a.name, q)
+                    || crate::types::contains_ignore_case_fast(&a.publisher, q)
+                    || crate::types::contains_ignore_case_fast(&a.source_badge, q)
             }
         })
         .map(|(i, _)| i)
@@ -534,32 +619,36 @@ impl PurgeCraftApp {
     }
 
     pub fn start_system_clean_scan(&mut self) {
+        let lang = self.lang();
         self.system_clean_is_busy = true;
-        self.system_clean_busy_msg = "Сканирование системы...".to_string();
+        self.system_clean_busy_msg = crate::i18n::t(lang, "Сканирование системы...", "Scanning system...").to_string();
         let (tx, rx) = std::sync::mpsc::channel();
         self.system_clean_rx = Some(rx);
         crate::cleaner::spawn_system_clean_scan(tx);
     }
 
     pub fn start_system_clean_delete(&mut self) {
+        let lang = self.lang();
         self.system_clean_is_busy = true;
-        self.system_clean_busy_msg = "Очистка системного мусора...".to_string();
+        self.system_clean_busy_msg = crate::i18n::t(lang, "Очистка системного мусора...", "Cleaning system junk...").to_string();
         let (tx, rx) = std::sync::mpsc::channel();
         self.system_clean_rx = Some(rx);
         crate::cleaner::spawn_system_clean_delete(self.system_clean_items.clone(), tx);
     }
 
     pub fn start_dev_clean_scan(&mut self) {
+        let lang = self.lang();
         self.dev_clean_is_busy = true;
-        self.dev_clean_busy_msg = "Сканирование сред разработки...".to_string();
+        self.dev_clean_busy_msg = crate::i18n::t(lang, "Сканирование сред разработки...", "Scanning dev environments...").to_string();
         let (tx, rx) = std::sync::mpsc::channel();
         self.dev_clean_rx = Some(rx);
         crate::cleaner::spawn_dev_clean_scan(tx);
     }
 
     pub fn start_dev_clean_delete(&mut self) {
+        let lang = self.lang();
         self.dev_clean_is_busy = true;
-        self.dev_clean_busy_msg = "Очистка кэшей библиотек...".to_string();
+        self.dev_clean_busy_msg = crate::i18n::t(lang, "Очистка кэшей библиотек...", "Cleaning package caches...").to_string();
         let (tx, rx) = std::sync::mpsc::channel();
         self.dev_clean_rx = Some(rx);
         crate::cleaner::spawn_dev_clean_delete(self.dev_clean_items.clone(), tx);
@@ -569,13 +658,15 @@ impl PurgeCraftApp {
         if self.winget_is_busy {
             return;
         }
+        let lang = self.lang();
         self.winget_is_busy = true;
-        self.winget_busy_msg = "Получение списка пакетов Winget...".to_string();
+        self.winget_busy_msg = crate::i18n::t(lang, "Получение списка пакетов Winget...", "Fetching Winget packages...").to_string();
         let (tx, rx) = std::sync::mpsc::channel();
         self.winget_task_rx = Some(rx);
+        let ok_msg = crate::i18n::t(lang, "Список пакетов Winget успешно обновлен.", "Winget package list updated.").to_string();
         std::thread::spawn(move || {
             let pkgs = scan_winget_packages();
-            let _ = tx.send((Ok("Список пакетов Winget успешно обновлен.".to_string()), Some(pkgs)));
+            let _ = tx.send((Ok(ok_msg), Some(pkgs)));
         });
     }
 
@@ -605,10 +696,21 @@ impl PurgeCraftApp {
             || self.update_modal_open
             || self.shader_modal_open
             || self.tracker_modal_open
+            || self.xml_viewer_open
+            || self.traced_manager_open
+            || self.tracker_post_open
+            || self.related_apps_open
+            || self.wizard_ask_open
+            || self.recent_popup_open
+            || self.self_uninstall_open
+            || self.startup_delete_confirm_open
     }
 
     pub fn close_all_modals(&mut self) {
         self.settings_open = false;
+        if self.wizard_phase != WizardPhase::Deleting {
+            self.wizard_open = false;
+        }
         self.uninstall_confirm_open = false;
         self.force_confirm_open = false;
         self.running_processes_modal_open = false;
@@ -625,9 +727,18 @@ impl PurgeCraftApp {
         self.update_modal_open = false;
         self.shader_modal_open = false;
         self.tracker_modal_open = false;
+        self.xml_viewer_open = false;
+        self.traced_manager_open = false;
+        self.tracker_post_open = false;
+        self.related_apps_open = false;
+        self.wizard_ask_open = false;
+        self.recent_popup_open = false;
+        self.self_uninstall_open = false;
+        self.startup_delete_confirm_open = false;
     }
 
     pub fn refresh_data(&mut self) {
+        let lang = self.lang();
         let mut apps = scan_win32_apps();
         apps.retain(|a| !self.recently_uninstalled.contains(&a.id.to_lowercase()) && !self.recently_uninstalled.contains(&a.name.to_lowercase()));
         self.new_apps_count = apply_known_apps(&mut apps);
@@ -637,9 +748,11 @@ impl PurgeCraftApp {
         spawn_size_calculator(&self.apps, self.size_tx.clone());
         let total_size: u64 = self.apps.iter().map(|a| a.size_bytes).sum();
         self.status_msg = format!(
-            "{} программ, {}, обновление данных...",
+            "{} {}, {}, {}",
             self.apps.len(),
-            format_size(total_size)
+            crate::i18n::t(lang, "программ", "programs"),
+            crate::types::format_size_lang(total_size, lang),
+            crate::i18n::t(lang, "обновление данных...", "refreshing...")
         );
         self.is_refreshing = true;
 
@@ -668,9 +781,20 @@ impl PurgeCraftApp {
 
         self.batch_selected.clear();
         self.icon_textures.clear();
+        self.icon_requested.clear();
         if !self.apps.is_empty() && self.selected_app_idx.is_none() {
             self.selected_app_idx = Some(0);
         }
+    }
+
+    pub fn request_app_icon(&mut self, id: &str, display_icon: &str) {
+        if display_icon.is_empty()
+            || self.icon_textures.contains_key(id)
+            || !self.icon_requested.insert(id.to_string())
+        {
+            return;
+        }
+        let _ = self.icon_req_tx.send((id.to_string(), display_icon.to_string()));
     }
 
     pub fn remove_registry_entry(&mut self, app: &InstalledApp) {
@@ -680,11 +804,65 @@ impl PurgeCraftApp {
             cmd.creation_flags(scanner::CREATE_NO_WINDOW);
             let _ = cmd.args(["-NoProfile", "-NonInteractive", "-Command", &app.uninstall_string]).output();
         } else if !app.registry_path.is_empty() {
+            if self.settings.backup_registry {
+                let extra = vec![app.registry_path.clone()];
+                let _ = scanner::backup_registry_traces(&app.name, &[], &extra);
+            }
             let _ = scanner::delete_registry_key_by_path(&app.registry_path);
         }
         self.remove_app_from_list(&app.id, &app.name);
-        self.status_msg = format!("Запись «{}» успешно удалена из списка Windows.", app.name);
+        let lang = self.lang();
+        self.status_msg = format!(
+            "{} «{}» {}",
+            crate::i18n::t(lang, "Запись", "Entry"),
+            app.name,
+            crate::i18n::t(lang, "удалена из списка Windows.", "removed from Windows list.")
+        );
         self.refresh_data();
+    }
+
+    pub fn open_xml_viewer(&mut self, title: String, content: String) {
+        self.xml_viewer_title = title;
+        self.xml_viewer_content = content;
+        self.xml_viewer_copied = false;
+        self.xml_viewer_open = true;
+    }
+
+    pub fn find_related_apps(&self, target: &InstalledApp) -> Vec<InstalledApp> {
+        find_related_apps_in(&self.apps, target)
+    }
+
+    pub fn confirm_uninstall_direct(&mut self, app: InstalledApp) {
+        self.uninstall_target_app = Some(app);
+        self.uninstall_confirm_open = true;
+    }
+
+    pub fn request_uninstall(&mut self, app: InstalledApp) {
+        let related = self.find_related_apps(&app);
+        if !related.is_empty() {
+            self.related_apps_primary = Some(app);
+            self.related_apps_matches = related;
+            self.related_apps_open = true;
+        } else {
+            self.confirm_uninstall_direct(app);
+        }
+    }
+
+    pub fn finish_uninstaller_and_maybe_wizard(&mut self, app: InstalledApp) {
+        match self.settings.wizard_auto_start.as_str() {
+            "never" => {
+                self.remove_app_from_list(&app.id, &app.name);
+                self.refresh_data();
+            }
+            "ask" => {
+                self.remove_app_from_list(&app.id, &app.name);
+                self.wizard_ask_app = Some(app);
+                self.wizard_ask_open = true;
+            }
+            _ => {
+                self.start_wizard_scan(app);
+            }
+        }
     }
 
     pub fn render_uninstaller(&mut self, ui: &mut egui::Ui) {
@@ -693,11 +871,6 @@ impl PurgeCraftApp {
 
     pub fn render_startup(&mut self, ui: &mut egui::Ui) {
         tabs::render_startup_tab(self, ui);
-    }
-
-    pub fn request_uninstall(&mut self, app: InstalledApp) {
-        self.uninstall_target_app = Some(app);
-        self.uninstall_confirm_open = true;
     }
 
     pub fn execute_uninstall(&mut self, app: InstalledApp) {
@@ -722,7 +895,7 @@ impl PurgeCraftApp {
             }
         }
 
-        self.start_wizard_scan(app);
+        self.finish_uninstaller_and_maybe_wizard(app);
     }
 
     pub fn push_tracker_log(&mut self, msg: scanner::TrackerLiveMsg) {
@@ -747,13 +920,16 @@ impl PurgeCraftApp {
                 self.selected_app_idx = if !self.apps.is_empty() { Some(0) } else { None };
             }
         }
+        let lang = self.lang();
         self.wizard_app_title = app.name.clone();
         self.wizard_target_app = Some(app.clone());
+        self.wizard_extra_apps.clear();
         self.wizard_phase = WizardPhase::Scanning;
         self.wizard_scan_progress = 0.0;
-        self.wizard_scan_current_path = "Инициализация поиска остатков...".to_string();
+        self.wizard_scan_current_path = crate::i18n::t(lang, "Инициализация поиска остатков...", "Initializing leftover scan...").to_string();
         self.wizard_traces.clear();
         self.wizard_report = None;
+        self.wizard_last_backup_dir = None;
         self.wizard_xml_status = None;
         self.wizard_scan_rx = Some(spawn_scan_leftovers_stream(
             app,
@@ -791,22 +967,28 @@ impl PurgeCraftApp {
     }
 
     pub fn launch_current_batch_app(&mut self) {
-        if self.batch_queue_idx < self.batch_queue_apps.len() {
+        self.batch_queue_child = None;
+        while self.batch_queue_idx < self.batch_queue_apps.len() {
             let app = &self.batch_queue_apps[self.batch_queue_idx];
-            if !app.uninstall_string.is_empty() {
-                if app.is_uwp {
-                    let mut cmd = Command::new("powershell");
-                    #[cfg(windows)]
-                    cmd.creation_flags(scanner::CREATE_NO_WINDOW);
-                    let _ = cmd.args(["-NoProfile", "-NonInteractive", "-Command", &app.uninstall_string]).spawn();
-                } else {
-                    let mut cmd = Command::new("cmd");
-                    #[cfg(windows)]
-                    cmd.creation_flags(scanner::CREATE_NO_WINDOW);
-                    let _ = cmd.args(["/c", &app.uninstall_string]).spawn();
-                }
+            if app.uninstall_string.is_empty() {
+                self.batch_queue_statuses[self.batch_queue_idx] = "Пропущено".to_string();
+                self.batch_queue_idx += 1;
+                continue;
             }
+            let child = if app.is_uwp {
+                let mut cmd = Command::new("powershell");
+                #[cfg(windows)]
+                cmd.creation_flags(scanner::CREATE_NO_WINDOW);
+                cmd.args(["-NoProfile", "-NonInteractive", "-Command", &app.uninstall_string]).spawn().ok()
+            } else {
+                let mut cmd = Command::new("cmd");
+                #[cfg(windows)]
+                cmd.creation_flags(scanner::CREATE_NO_WINDOW);
+                cmd.args(["/c", &app.uninstall_string]).spawn().ok()
+            };
+            self.batch_queue_child = child;
             self.batch_queue_statuses[self.batch_queue_idx] = "Выполняется...".to_string();
+            break;
         }
     }
 
@@ -828,21 +1010,104 @@ impl PurgeCraftApp {
         modals::render_all_modals(self, ctx);
     }
 
-    pub fn export_html(&self) {
-        let path = "Installed_Software_Audit.html";
-        let mut html = String::from(
-            "<!DOCTYPE html><html><head><meta charset='utf-8'><title>PurgeCraft Audit</title>"
+    pub fn export_html(&mut self) {
+        let lang = self.lang();
+        let Some(path) = rfd::FileDialog::new()
+            .set_file_name("PurgeCraft_Audit.html")
+            .add_filter("HTML", &["html"])
+            .save_file()
+        else {
+            return;
+        };
+
+        use crate::types::html_escape;
+        let title = crate::i18n::t(lang, "Аудит установленного ПО и автозагрузки", "Installed Software & Startup Audit");
+        let apps_hdr = crate::i18n::t(lang, "Установленные программы", "Installed Programs");
+        let startup_hdr = crate::i18n::t(lang, "Автозагрузка", "Startup Programs");
+        let col_name = crate::i18n::col_name(lang);
+        let col_type = crate::i18n::t(lang, "Тип", "Type");
+        let col_size = crate::i18n::col_size(lang);
+        let col_date = crate::i18n::col_date(lang);
+        let col_pub = crate::i18n::col_publisher(lang);
+        let col_cmd = crate::i18n::t(lang, "Команда", "Command");
+        let col_loc = crate::i18n::t(lang, "Расположение", "Location");
+        let col_state = crate::i18n::t(lang, "Статус", "Status");
+
+        let mut html = format!(
+            "<!DOCTYPE html><html><head><meta charset='utf-8'><title>{}</title>\
+             <style>body{{font-family:Segoe UI,sans-serif;padding:24px;background:#f9fafb;color:#111827;}}\
+             h1,h2{{margin-top:24px;}}table{{width:100%;border-collapse:collapse;background:#fff;margin-bottom:24px;}}\
+             th,td{{padding:8px 12px;border:1px solid #e5e7eb;text-align:left;font-size:13px;}}th{{background:#f3f4f6;}}</style></head><body>\
+             <h1>{}</h1><h2>{} ({})</h2><table><tr><th>{}</th><th>{}</th><th>{}</th><th>{}</th><th>{}</th></tr>",
+            html_escape(title),
+            html_escape(title),
+            html_escape(apps_hdr),
+            self.apps.len(),
+            html_escape(col_name),
+            html_escape(col_type),
+            html_escape(col_size),
+            html_escape(col_date),
+            html_escape(col_pub),
         );
-        html.push_str("<style>body{font-family:Segoe UI, sans-serif;padding:24px;background:#f9fafb;}table{width:100%;border-collapse:collapse;background:#fff;}th,td{padding:8px 12px;border:1px solid #e5e7eb;text-align:left;}th{background:#f3f4f6;}</style></head><body>");
-        html.push_str(&format!("<h1>Аудит установленного ПО ({} программ)</h1><table><tr><th>Название</th><th>Тип</th><th>Размер</th><th>Дата</th><th>Издатель</th></tr>", self.apps.len()));
+
         for a in &self.apps {
-            let type_str = if a.is_uwp { "Windows Store" } else if a.is_64bit { "64-бит" } else { "32-бит" };
-            html.push_str(&format!("<tr><td><b>{}</b></td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>", a.name, type_str, format_size(a.size_bytes), a.install_date, a.publisher));
+            let type_str = if a.is_uwp {
+                "Windows Store"
+            } else if a.is_64bit {
+                crate::i18n::t(lang, "64-бит", "64-bit")
+            } else {
+                crate::i18n::t(lang, "32-бит", "32-bit")
+            };
+            html.push_str(&format!(
+                "<tr><td><b>{}</b></td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+                html_escape(&a.name),
+                html_escape(type_str),
+                html_escape(&crate::types::format_size_lang(a.size_bytes, lang)),
+                html_escape(&a.install_date),
+                html_escape(&a.publisher),
+            ));
+        }
+        html.push_str(&format!(
+            "</table><h2>{} ({})</h2><table><tr><th>{}</th><th>{}</th><th>{}</th><th>{}</th></tr>",
+            html_escape(startup_hdr),
+            self.startup_items.len(),
+            html_escape(col_name),
+            html_escape(col_state),
+            html_escape(col_loc),
+            html_escape(col_cmd),
+        ));
+        for s in &self.startup_items {
+            let state = if s.is_enabled {
+                crate::i18n::t(lang, "Включено", "Enabled")
+            } else {
+                crate::i18n::t(lang, "Отключено", "Disabled")
+            };
+            html.push_str(&format!(
+                "<tr><td><b>{}</b></td><td>{}</td><td>{}</td><td><code>{}</code></td></tr>",
+                html_escape(&s.name),
+                html_escape(state),
+                html_escape(&s.source),
+                html_escape(&s.command),
+            ));
         }
         html.push_str("</table></body></html>");
 
-        if std::fs::write(path, html).is_ok() {
-            let _ = open::that(path);
+        match std::fs::write(&path, html) {
+            Ok(()) => {
+                self.status_msg = format!(
+                    "{}: {}",
+                    crate::i18n::t(lang, "Отчет сохранен", "Report exported"),
+                    path.display()
+                );
+                let _ = open::that(&path);
+            }
+            Err(e) => {
+                self.status_msg = format!(
+                    "{}: {}",
+                    crate::i18n::t(lang, "Ошибка экспорта HTML", "HTML export error"),
+                    e
+                );
+            }
         }
     }
 }
@@ -853,6 +1118,63 @@ impl eframe::App for PurgeCraftApp {
         if self.applied_text_scale != Some(self.settings.text_scale) {
             ctx.set_zoom_factor(self.settings.text_scale);
             self.applied_text_scale = Some(self.settings.text_scale);
+        }
+
+        // Drain initial asynchronous Win32 scan so the window appears instantaneously
+        if let Some(rx) = self.win32_rx.take() {
+            if let Ok((mut apps, new_count, traced)) = rx.try_recv() {
+                apps.retain(|a| {
+                    !self.recently_uninstalled.contains(&a.id.to_lowercase())
+                        && !self.recently_uninstalled.contains(&a.name.to_lowercase())
+                });
+                let total_size: u64 = apps.iter().map(|a| a.size_bytes).sum();
+                let count = apps.len();
+                self.apps = apps;
+                self.new_apps_count = new_count;
+                self.traced_apps = traced;
+                if self.settings.popup_recent && new_count > 0 {
+                    self.recent_popup_open = true;
+                }
+                if let Some(clean_path) = self.pending_clean_path.take() {
+                    let clean_low = clean_path.to_lowercase();
+                    let stem_low = std::path::Path::new(&clean_path)
+                        .file_stem()
+                        .map(|s| s.to_string_lossy().to_lowercase())
+                        .unwrap_or_else(|| clean_low.clone());
+                    if let Some(pos) = self.apps.iter().position(|a| {
+                        (!a.install_location.is_empty() && clean_low.contains(&a.install_location.to_lowercase()))
+                            || a.name.to_lowercase().contains(&stem_low)
+                    }) {
+                        self.selected_app_idx = Some(pos);
+                    }
+                } else if count > 0 && self.selected_app_idx.is_none() {
+                    self.selected_app_idx = Some(0);
+                }
+                self.bump_apps_generation();
+                let lang = self.lang();
+                self.status_msg = format!(
+                    "{} {}, {}",
+                    count,
+                    crate::i18n::t(lang, "программ", "programs"),
+                    crate::types::format_size_lang(total_size, lang)
+                );
+                ctx.request_repaint();
+            } else {
+                self.win32_rx = Some(rx);
+                ctx.request_repaint_after(std::time::Duration::from_millis(30));
+            }
+        }
+
+        // Drain background icon extractions and upload textures on UI thread without blocking scroll
+        let mut icons_arrived = false;
+        while let Ok((id, img_opt)) = self.icon_res_rx.try_recv() {
+            let tex_opt = img_opt.map(|img| ctx.load_texture(&id, img, Default::default()));
+            self.icon_textures.insert(id.clone(), tex_opt);
+            self.icon_requested.remove(&id);
+            icons_arrived = true;
+        }
+        if icons_arrived {
+            ctx.request_repaint();
         }
 
         // Drain asynchronous background size calculations
@@ -937,8 +1259,14 @@ impl eframe::App for PurgeCraftApp {
                 self.portable_rx = None;
                 self.is_refreshing = false;
                 self.bump_apps_generation();
+                let lang = self.lang();
                 let total_size: u64 = self.apps.iter().map(|a| a.size_bytes).sum();
-                self.status_msg = format!("{} программ, {}", self.apps.len(), format_size(total_size));
+                self.status_msg = format!(
+                    "{} {}, {}",
+                    self.apps.len(),
+                    crate::i18n::t(lang, "программ", "programs"),
+                    crate::types::format_size_lang(total_size, lang)
+                );
                 ctx.request_repaint();
             }
         }
@@ -946,6 +1274,7 @@ impl eframe::App for PurgeCraftApp {
         // Drain asynchronous Winget task
         if let Some(rx) = &self.winget_task_rx {
             if let Ok((res, pkgs)) = rx.try_recv() {
+                let lang = self.lang();
                 self.winget_is_busy = false;
                 self.winget_task_rx = None;
                 if let Some(pkgs) = pkgs {
@@ -956,7 +1285,7 @@ impl eframe::App for PurgeCraftApp {
                         self.winget_msg = Some(msg);
                     }
                     Err(e) => {
-                        self.winget_msg = Some(format!("Ошибка: {}", e));
+                        self.winget_msg = Some(format!("{}: {}", crate::i18n::t(lang, "Ошибка", "Error"), e));
                     }
                 }
                 self.refresh_data();
@@ -967,16 +1296,23 @@ impl eframe::App for PurgeCraftApp {
         // Drain asynchronous System Clean Task
         if let Some(rx) = &self.system_clean_rx {
             if let Ok(msg) = rx.try_recv() {
+                let lang = self.lang();
                 self.system_clean_is_busy = false;
                 self.system_clean_rx = None;
                 match msg {
                     crate::cleaner::SystemCleanTaskMsg::ScanFinished(items) => {
                         self.system_clean_items = items;
-                        self.system_clean_msg = Some("Сканирование системы завершено".to_string());
+                        self.system_clean_msg = Some(crate::i18n::t(lang, "Сканирование системы завершено", "System scan complete").to_string());
                     }
                     crate::cleaner::SystemCleanTaskMsg::CleanFinished { files, bytes, refreshed_items } => {
                         self.system_clean_items = refreshed_items;
-                        self.system_clean_msg = Some(format!("Успешно очищено: {} файлов ({})", files, format_size(bytes)));
+                        self.system_clean_msg = Some(format!(
+                            "{}: {} {} ({})",
+                            crate::i18n::t(lang, "Успешно очищено", "Successfully cleaned"),
+                            files,
+                            crate::i18n::t(lang, "файлов", "files"),
+                            crate::types::format_size_lang(bytes, lang)
+                        ));
                     }
                 }
                 ctx.request_repaint();
@@ -989,16 +1325,23 @@ impl eframe::App for PurgeCraftApp {
         // Drain asynchronous Dev Clean Task
         if let Some(rx) = &self.dev_clean_rx {
             if let Ok(msg) = rx.try_recv() {
+                let lang = self.lang();
                 self.dev_clean_is_busy = false;
                 self.dev_clean_rx = None;
                 match msg {
                     crate::cleaner::DevCleanTaskMsg::ScanFinished(items) => {
                         self.dev_clean_items = items;
-                        self.dev_clean_msg = Some("Сканирование сред разработки завершено".to_string());
+                        self.dev_clean_msg = Some(crate::i18n::t(lang, "Сканирование сред разработки завершено", "Dev environments scan complete").to_string());
                     }
                     crate::cleaner::DevCleanTaskMsg::CleanFinished { files, bytes, refreshed_items } => {
                         self.dev_clean_items = refreshed_items;
-                        self.dev_clean_msg = Some(format!("Успешно освобождено: {} файлов ({})", files, format_size(bytes)));
+                        self.dev_clean_msg = Some(format!(
+                            "{}: {} {} ({})",
+                            crate::i18n::t(lang, "Успешно освобождено", "Successfully freed"),
+                            files,
+                            crate::i18n::t(lang, "файлов", "files"),
+                            crate::types::format_size_lang(bytes, lang)
+                        ));
                     }
                 }
                 ctx.request_repaint();
@@ -1030,12 +1373,27 @@ impl eframe::App for PurgeCraftApp {
                     self.uninstall_child = None;
                     self.uninstall_waiting_open = false;
                     if let Some(app) = self.uninstall_waiting_app.take() {
-                        self.remove_app_from_list(&app.id, &app.name);
-                        self.start_wizard_scan(app);
+                        self.finish_uninstaller_and_maybe_wizard(app);
                     }
                 }
             }
             ctx.request_repaint_after(std::time::Duration::from_millis(200));
+        }
+
+        // Poll batch uninstaller queue process completion and auto-advance
+        if self.batch_queue_open && self.batch_queue_idx < self.batch_queue_apps.len() {
+            if let Some(child) = &mut self.batch_queue_child {
+                if let Ok(Some(_status)) = child.try_wait() {
+                    self.batch_queue_child = None;
+                    let idx = self.batch_queue_idx;
+                    if idx < self.batch_queue_statuses.len() {
+                        self.batch_queue_statuses[idx] = "Завершено".to_string();
+                    }
+                    self.batch_queue_idx += 1;
+                    self.launch_current_batch_app();
+                }
+            }
+            ctx.request_repaint_after(std::time::Duration::from_millis(250));
         }
 
         // Drain Realtime Leftovers Scan Stream
@@ -1070,19 +1428,27 @@ impl eframe::App for PurgeCraftApp {
                         self.wizard_delete_progress = progress;
                         self.wizard_scan_current_path = path;
                     }
-                    DeleteProgressMsg::Done { deleted_count, bytes_freed, log_path, log_content, scheduled_reboot_items } => {
+                    DeleteProgressMsg::Done { deleted_count, bytes_freed, log_path, log_content, scheduled_reboot_items, backup_dir } => {
+                        let lang = self.lang();
                         self.wizard_last_log_path = Some(log_path);
                         self.wizard_last_log_content = log_content;
+                        self.wizard_last_backup_dir = backup_dir;
                         self.wizard_report = Some(format!(
-                            "Успешно удалено элементов: {}\nОсвобождено дискового пространства: {}",
+                            "{}: {}\n{}: {}",
+                            crate::i18n::t(lang, "Успешно удалено элементов", "Items successfully deleted"),
                             deleted_count,
-                            format_size(bytes_freed)
+                            crate::i18n::t(lang, "Освобождено дискового пространства", "Disk space freed"),
+                            crate::types::format_size_lang(bytes_freed, lang)
                         ));
                         self.wizard_phase = WizardPhase::Finished;
                         self.wizard_delete_rx = None;
                         self.batch_selected.clear();
                         if let Some(app) = self.wizard_target_app.clone() {
                             self.remove_app_from_list(&app.id, &app.name);
+                        }
+                        let extras = self.wizard_extra_apps.clone();
+                        for extra in extras {
+                            self.remove_app_from_list(&extra.id, &extra.name);
                         }
                         self.refresh_data();
 
@@ -1106,12 +1472,17 @@ impl eframe::App for PurgeCraftApp {
                 if let Ok(Some(_status)) = child.try_wait() {
                     self.tracker_child = None;
                     self.tracker_process_finished = true;
+                    let lang = self.lang();
                     Self::push_bounded_tracker_log(
                         &mut self.tracker_live_log,
                         scanner::TrackerLiveMsg {
                             time: chrono::Local::now().format("%H:%M:%S").to_string(),
                             action: String::new(),
-                            path: "Процесс инсталлятора завершен. Нажмите 'Установить и следить' для анализа.".to_string(),
+                            path: crate::i18n::t(
+                                lang,
+                                "Процесс инсталлятора завершен. Нажмите 'Установить и следить' для анализа.",
+                                "Installer process finished. Click 'Install & Track' to analyze traces.",
+                            ).to_string(),
                         },
                     );
                 }
@@ -1130,7 +1501,7 @@ impl eframe::App for PurgeCraftApp {
                 self.refresh_data();
             }
 
-            // Ctrl + 1..3 - Navigation between tabs and views
+            // Ctrl + 1..4, Ctrl+F, Ctrl+, - Navigation and quick actions
             if i.modifiers.command {
                 if i.key_pressed(egui::Key::Num1) {
                     self.active_tab = ActiveTab::Uninstaller;
@@ -1140,8 +1511,18 @@ impl eframe::App for PurgeCraftApp {
                     self.uninstaller_view = UninstallerViewMode::DiskTreemap;
                 } else if i.key_pressed(egui::Key::Num3) {
                     self.active_tab = ActiveTab::Startup;
+                } else if i.key_pressed(egui::Key::Num4) {
+                    self.tracker_installer_path.clear();
+                    self.tracker_app_name.clear();
+                    self.tracker_traces.clear();
+                    self.tracker_snapshot_before = None;
+                    self.tracker_step = TrackerStep::SelectInstaller;
+                    self.tracker_modal_open = true;
                 } else if i.key_pressed(egui::Key::F) {
                     self.focus_search_requested = true;
+                } else if i.key_pressed(egui::Key::Comma) {
+                    self.temp_settings = self.settings.clone();
+                    self.settings_open = true;
                 }
             }
 
@@ -1290,6 +1671,8 @@ impl eframe::App for PurgeCraftApp {
                         autoupdater::check_for_updates_async(
                             self.settings.github_repo.clone(),
                             env!("CARGO_PKG_VERSION").to_string(),
+                            self.settings.check_beta,
+                            lang,
                             self.update_tx.clone(),
                         );
                         self.update_modal_open = true;
@@ -1480,6 +1863,10 @@ impl eframe::App for PurgeCraftApp {
                         ui.close_menu();
                     }
                     ui.separator();
+                    if ui.button(crate::i18n::t(lang, "База отслеженных программ...", "Traced programs database...")).clicked() {
+                        self.traced_manager_open = true;
+                        ui.close_menu();
+                    }
                     if ui.button(crate::i18n::t(lang, "Экспорт списка в HTML...", "Export list to HTML...")).clicked() {
                         self.export_html();
                         ui.close_menu();
@@ -1612,9 +1999,9 @@ impl eframe::App for PurgeCraftApp {
                         }
                     });
 
-                    // New apps pill button (shown only if new apps actually exist)
+                    // New apps pill button (shown only if new apps exist and toolbar toggle is enabled)
                     let actual_new_count = self.apps.iter().filter(|a| a.is_new).count();
-                    if actual_new_count > 0 {
+                    if actual_new_count > 0 && self.settings.show_recent_in_toolbar {
                         ui.separator();
                         let clear_new_btn_title = format!("{} ({})", crate::i18n::t(lang, "Сбросить отметку «Новое»", "Clear \"New\" marks"), actual_new_count);
                         let clear_new_tip = crate::i18n::t(lang, "Снять отметку «Новое» со всех недавно установленных программ", "Clear \"New\" mark from all recently installed programs");
@@ -1730,6 +2117,48 @@ impl eframe::App for PurgeCraftApp {
     }
 }
 
+fn find_related_apps_in(apps: &[InstalledApp], target: &InstalledApp) -> Vec<InstalledApp> {
+    if target.is_system_component || target.name.trim().len() < 5 {
+        return Vec::new();
+    }
+    let words: Vec<&str> = target
+        .name
+        .split_whitespace()
+        .filter(|w| !w.starts_with('(') && !w.chars().all(|c| c.is_ascii_digit() || c == '.'))
+        .collect();
+    let stem = if words.len() >= 2 {
+        format!("{} {}", words[0], words[1]).to_lowercase()
+    } else if let Some(first) = words.first() {
+        if first.len() >= 6 { first.to_lowercase() } else { String::new() }
+    } else {
+        String::new()
+    };
+    let target_loc = target.install_location.trim().trim_end_matches('\\').to_lowercase();
+    let has_safe_loc = !target_loc.is_empty() && scanner::is_safe_app_dir(std::path::Path::new(&target_loc));
+
+    let mut matches: Vec<InstalledApp> = apps
+        .iter()
+        .filter(|other| {
+            if other.id == target.id || other.is_system_component {
+                return false;
+            }
+            let same_loc = has_safe_loc
+                && !other.install_location.is_empty()
+                && other.install_location.trim().trim_end_matches('\\').to_lowercase() == target_loc;
+            let same_stem = !stem.is_empty()
+                && other.name.to_lowercase().starts_with(&format!("{} ", stem))
+                && (target.publisher.is_empty()
+                    || other.publisher.is_empty()
+                    || other.publisher.eq_ignore_ascii_case(&target.publisher));
+            same_loc || same_stem
+        })
+        .take(15)
+        .cloned()
+        .collect();
+    matches.sort_by(|a, b| a.name.cmp(&b.name));
+    matches
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1798,5 +2227,111 @@ mod tests {
         };
         let res = filter_and_sort_app_indices(&apps, &key);
         assert_eq!(res, vec![1, 0]);
+    }
+
+    #[test]
+    fn test_find_related_apps_in_prefix_and_isolation() {
+        let mut primary = sample_app("1", "Acme Studio", "Acme Corp", 100, false, false);
+        primary.install_location = r"C:\Apps\AcmeStudio".to_string();
+        let mut plugin = sample_app("2", "Acme Studio Audio Pack", "Acme Corp", 50, false, false);
+        plugin.install_location = r"C:\Apps\AcmeAudio".to_string();
+        let mut unrelated = sample_app("3", "Firefox", "Mozilla", 200, false, false);
+        unrelated.install_location = r"C:\Apps\Firefox".to_string();
+        let mut sys = sample_app("4", "Acme Studio Runtime Update", "Acme Corp", 20, false, true);
+        sys.install_location = r"C:\Apps\AcmeSys".to_string();
+
+        let all = vec![primary.clone(), plugin, unrelated, sys];
+        let rel = find_related_apps_in(&all, &primary);
+        assert_eq!(rel.len(), 1);
+        assert_eq!(rel[0].id, "2");
+    }
+
+    #[test]
+    #[ignore]
+    fn perf_baseline_suite() {
+        use std::time::Instant;
+
+        let t0 = Instant::now();
+        let win32 = scan_win32_apps();
+        let win32_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        let t0 = Instant::now();
+        let uwp = scan_uwp_apps();
+        let uwp_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        let t0 = Instant::now();
+        let startup = scan_startup_items();
+        let startup_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        let t0 = Instant::now();
+        let sys_clean = crate::cleaner::scan_system_clean_items();
+        let sys_clean_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        let t0 = Instant::now();
+        let dev_clean = crate::cleaner::scan_dev_clean_items();
+        let dev_clean_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        let t0 = Instant::now();
+        let shaders = scan_shader_caches();
+        let shaders_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        let t0 = Instant::now();
+        let services = crate::cleaner::scan_windows_services();
+        let services_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        let sample_target = win32
+            .iter()
+            .find(|a| !a.is_system_component && !a.install_location.is_empty())
+            .cloned()
+            .unwrap_or_else(|| sample_app("x", "PurgeCraftTestApp", "PurgeCraft", 0, false, false));
+        let t0 = Instant::now();
+        let leftovers = scanner::scan_leftovers(&sample_target, &win32);
+        let leftovers_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        let key = AppFilterKey {
+            query: "micro".to_string(),
+            category: AppCategory::All,
+            drive_filter: None,
+            sort_column: SortColumn::Name,
+            sort_order: SortOrder::Ascending,
+            highlight_recent: true,
+            tree_updates_mode: "collapsed".to_string(),
+            apps_generation: 0,
+        };
+        let t0 = Instant::now();
+        let mut sink = 0usize;
+        for _ in 0..1000 {
+            sink ^= filter_and_sort_app_indices(&win32, &key).len();
+        }
+        let filter_1000_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        let mut size_targets: Vec<InstalledApp> = win32
+            .iter()
+            .filter(|a| !a.install_location.is_empty())
+            .take(30)
+            .cloned()
+            .collect();
+        for a in &mut size_targets {
+            a.size_bytes = 0;
+        }
+        let t0 = Instant::now();
+        let (stx, srx) = std::sync::mpsc::channel();
+        spawn_size_calculator(&size_targets, stx);
+        let mut calculated = 0usize;
+        while srx.recv().is_ok() {
+            calculated += 1;
+        }
+        let size_calc_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        println!("PERF|scan_win32_apps|{:.2}|{}", win32_ms, win32.len());
+        println!("PERF|scan_uwp_apps|{:.2}|{}", uwp_ms, uwp.len());
+        println!("PERF|scan_startup_items|{:.2}|{}", startup_ms, startup.len());
+        println!("PERF|scan_system_clean|{:.2}|{}", sys_clean_ms, sys_clean.len());
+        println!("PERF|scan_dev_clean|{:.2}|{}", dev_clean_ms, dev_clean.len());
+        println!("PERF|scan_shader_caches|{:.2}|{}", shaders_ms, shaders.len());
+        println!("PERF|scan_windows_services|{:.2}|{}", services_ms, services.len());
+        println!("PERF|scan_leftovers|{:.2}|{}", leftovers_ms, leftovers.len());
+        println!("PERF|filter_sort_1000x|{:.2}|{}", filter_1000_ms, sink);
+        println!("PERF|batch_folder_sizes_30|{:.2}|{}", size_calc_ms, calculated);
     }
 }
