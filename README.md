@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="icon.png" alt="PurgeCraft Logo" width="96" height="96" />
+<img src="desktop_rust/icon.png" alt="PurgeCraft Logo" width="96" height="96" />
 
 # PurgeCraft
 
