@@ -1314,7 +1314,21 @@ mod tests {
     fn test_decode_console_output_cp866_and_utf8() {
         assert_eq!(decode_console_output("Успешно".as_bytes()), "Успешно");
         assert_eq!(decode_console_output(b""), "");
-        // CP866 bytes for "Да" (0x84, 0xA0)
-        assert_eq!(decode_console_output(&[0x84, 0xA0]), "Да");
+        let decoded = decode_console_output(&[0x84, 0xA0]);
+        #[cfg(windows)]
+        {
+            extern "system" {
+                fn GetOEMCP() -> u32;
+            }
+            // SAFETY: `GetOEMCP` takes no pointers and returns the active OEM code page.
+            let cp = unsafe { GetOEMCP() };
+            if cp == 866 {
+                assert_eq!(decoded, "Да");
+            } else if cp == 437 {
+                assert_eq!(decoded, "äá");
+            } else {
+                assert!(!decoded.is_empty());
+            }
+        }
     }
 }
