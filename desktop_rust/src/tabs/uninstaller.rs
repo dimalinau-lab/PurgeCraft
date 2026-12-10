@@ -193,7 +193,12 @@ pub fn render_uninstaller_tab(app: &mut PurgeCraftApp, ui: &mut egui::Ui) {
                     ui.end_row();
 
                     ui.label(RichText::new(crate::i18n::t(lang, "Установка:", "Installed:")).color(meta_label_color));
-                    ui.label(RichText::new(if a_item.install_date.is_empty() { "—" } else { &a_item.install_date }).strong());
+                    let date_disp = if a_item.install_date.is_empty() {
+                        std::borrow::Cow::Borrowed("—")
+                    } else {
+                        crate::i18n::localize_runtime_str(lang, &a_item.install_date)
+                    };
+                    ui.label(RichText::new(date_disp.as_ref()).strong());
                     ui.end_row();
 
                     ui.label(RichText::new(crate::i18n::t(lang, "Издатель:", "Publisher:")).color(meta_label_color));
@@ -629,8 +634,12 @@ pub fn render_uninstaller_tab(app: &mut PurgeCraftApp, ui: &mut egui::Ui) {
                             // Column 3: Date - CLICKABLE ANYWHERE + CONTEXT MENU
                             let (_, resp3) = row.col(|ui| {
                                 let dt_color = if is_selected { Color32::WHITE } else if app.dark_mode { Color32::from_rgb(161, 161, 170) } else { Color32::from_rgb(100, 116, 139) };
-                                let date_str = if item_app.install_date.is_empty() { "—" } else { &item_app.install_date };
-                                ui.label(RichText::new(date_str).color(dt_color));
+                                let date_disp = if item_app.install_date.is_empty() {
+                                    std::borrow::Cow::Borrowed("—")
+                                } else {
+                                    crate::i18n::localize_runtime_str(lang, &item_app.install_date)
+                                };
+                                ui.label(RichText::new(date_disp.as_ref()).color(dt_color));
                             });
                             handle_cell(resp3);
 

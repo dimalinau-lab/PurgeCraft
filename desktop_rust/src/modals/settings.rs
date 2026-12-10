@@ -163,8 +163,17 @@ pub fn render_settings_modal(app: &mut PurgeCraftApp, ctx: &egui::Context) {
                                 .selected_text(&app.temp_settings.language)
                                 .width(180.0)
                                 .show_ui(ui, |ui| {
-                                    ui.selectable_value(&mut app.temp_settings.language, "Russian (Русский)".to_string(), "Russian (Русский)");
-                                    ui.selectable_value(&mut app.temp_settings.language, "English".to_string(), "English");
+                                    for lang_opt in [
+                                        crate::i18n::Language::Chinese,
+                                        crate::i18n::Language::English,
+                                        crate::i18n::Language::Russian,
+                                        crate::i18n::Language::French,
+                                        crate::i18n::Language::Spanish,
+                                        crate::i18n::Language::Japanese,
+                                    ] {
+                                        let label = lang_opt.label();
+                                        ui.selectable_value(&mut app.temp_settings.language, label.to_string(), label);
+                                    }
                                 });
                         });
                     }

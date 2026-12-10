@@ -10,6 +10,10 @@ pub mod tabs;
 pub mod modals;
 pub mod cleaner;
 pub mod i18n;
+pub mod i18n_zh;
+pub mod i18n_fr;
+pub mod i18n_es;
+pub mod i18n_ja;
 pub mod app;
 
 use eframe::egui;
@@ -55,8 +59,57 @@ fn main() -> eframe::Result<()> {
             let initial_settings = settings::load_settings();
             cc.egui_ctx.set_zoom_factor(initial_settings.text_scale);
 
-            // Configure Segoe UI Emoji fallback for full Windows emoji rendering
+            // Configure Windows CJK (Chinese + Japanese) fonts + Segoe UI Emoji fallback
             let mut fonts = egui::FontDefinitions::default();
+            let zh_candidates = [
+                r"C:\Windows\Fonts\msyh.ttc",
+                r"C:\Windows\Fonts\msyh.ttf",
+                r"C:\Windows\Fonts\Deng.ttf",
+                r"C:\Windows\Fonts\simhei.ttf",
+                r"C:\Windows\Fonts\simsun.ttc",
+            ];
+            let ja_candidates = [
+                r"C:\Windows\Fonts\YuGothM.ttc",
+                r"C:\Windows\Fonts\YuGothR.ttc",
+                r"C:\Windows\Fonts\meiryo.ttc",
+                r"C:\Windows\Fonts\msgothic.ttc",
+            ];
+            let mut prop_insert_idx = 0;
+            for path in zh_candidates {
+                if let Ok(cjk_data) = std::fs::read(path) {
+                    fonts.font_data.insert(
+                        "cjk_zh".to_owned(),
+                        egui::FontData::from_owned(cjk_data).into(),
+                    );
+                    fonts.families
+                        .entry(egui::FontFamily::Proportional)
+                        .or_default()
+                        .insert(prop_insert_idx, "cjk_zh".to_owned());
+                    prop_insert_idx += 1;
+                    fonts.families
+                        .entry(egui::FontFamily::Monospace)
+                        .or_default()
+                        .push("cjk_zh".to_owned());
+                    break;
+                }
+            }
+            for path in ja_candidates {
+                if let Ok(ja_data) = std::fs::read(path) {
+                    fonts.font_data.insert(
+                        "cjk_ja".to_owned(),
+                        egui::FontData::from_owned(ja_data).into(),
+                    );
+                    fonts.families
+                        .entry(egui::FontFamily::Proportional)
+                        .or_default()
+                        .insert(prop_insert_idx, "cjk_ja".to_owned());
+                    fonts.families
+                        .entry(egui::FontFamily::Monospace)
+                        .or_default()
+                        .push("cjk_ja".to_owned());
+                    break;
+                }
+            }
             if let Ok(emoji_data) = std::fs::read(r"C:\Windows\Fonts\seguiemj.ttf") {
                 fonts.font_data.insert(
                     "seguiemj".to_owned(),

@@ -58,7 +58,7 @@ impl Default for AppSettings {
             github_repo: default_github_repo(),
             show_in_control_panel: true,
             use_total_commander: false,
-            language: "Russian (Русский)".to_string(),
+            language: crate::i18n::Language::detect_system().label().to_string(),
 
             show_toolbar_labels: true,
             compact_list: false,
@@ -159,9 +159,33 @@ pub fn apply_explorer_context_menu(enable: bool, language: &str) {
         Ok(p) => p.to_string_lossy().to_string(),
         Err(_) => return,
     };
-    let is_en = language.to_ascii_lowercase().contains("english");
-    let track_label = if is_en { "Install and Trace (PurgeCraft)" } else { "Установить и следить (PurgeCraft)" };
-    let clean_label = if is_en { "Find Leftovers with PurgeCraft" } else { "Найти остатки через PurgeCraft" };
+    let lang = crate::i18n::Language::from_label(language);
+    let (track_label, clean_label) = match lang {
+        crate::i18n::Language::Chinese => (
+            "使用 PurgeCraft 安装并监控",
+            "使用 PurgeCraft 查找残留",
+        ),
+        crate::i18n::Language::French => (
+            "Installer et suivre (PurgeCraft)",
+            "Rechercher les résidus (PurgeCraft)",
+        ),
+        crate::i18n::Language::Spanish => (
+            "Instalar y rastrear (PurgeCraft)",
+            "Buscar restos con PurgeCraft",
+        ),
+        crate::i18n::Language::Japanese => (
+            "PurgeCraft でインストール＆追跡",
+            "PurgeCraft で残存項目を検索",
+        ),
+        crate::i18n::Language::English => (
+            "Install and Trace (PurgeCraft)",
+            "Find Leftovers with PurgeCraft",
+        ),
+        crate::i18n::Language::Russian => (
+            "Установить и следить (PurgeCraft)",
+            "Найти остатки через PurgeCraft",
+        ),
+    };
 
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
     let track_targets = [

@@ -167,7 +167,7 @@ pub fn render_tracker_modal(app: &mut PurgeCraftApp, ctx: &egui::Context) {
                                                                 };
                                                                 ui.add(
                                                                     egui::Label::new(
-                                                                        RichText::new(&entry.action)
+                                                                        RichText::new(crate::i18n::localize_runtime_str(lang, &entry.action).as_ref())
                                                                             .monospace()
                                                                             .size(11.5)
                                                                             .color(act_color),
@@ -274,7 +274,11 @@ pub fn render_tracker_modal(app: &mut PurgeCraftApp, ctx: &egui::Context) {
                                 ui.style_mut().interaction.selectable_labels = false;
                                 for idx in row_range {
                                     if let Some(t) = app.tracker_traces.get(idx) {
-                                        let type_label = if t.trace_type == "registry_key" { "[Реестр]" } else { "[Папка]" };
+                                        let type_label = if t.trace_type == "registry_key" {
+                                            crate::i18n::t(lang, "[Реестр]", "[Registry]")
+                                        } else {
+                                            crate::i18n::t(lang, "[Папка]", "[Folder]")
+                                        };
                                         ui.add_sized(
                                             Vec2::new(ui.available_width(), row_height),
                                             egui::Label::new(format!("{} {}", type_label, t.path)).truncate(),

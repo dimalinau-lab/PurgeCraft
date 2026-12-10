@@ -161,7 +161,7 @@ pub fn render_startup_tab(app: &mut PurgeCraftApp, ui: &mut egui::Ui) {
 
                             // Column 3: Source
                             row.col(|ui| {
-                                ui.label(&item.source);
+                                ui.label(crate::i18n::localize_runtime_str(lang, &item.source).as_ref());
                             });
 
                             // Column 4: Command

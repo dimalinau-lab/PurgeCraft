@@ -20,7 +20,7 @@ use crate::settings::{AppSettings, load_settings, save_settings, resolve_dark_mo
 use crate::autoupdater;
 use crate::types::{
     WizardPhase, ActiveTab, SettingsTab, AppCategory, StartupFilter, TrackerStep,
-    SortColumn, SortOrder, format_size, jump_to_regedit, open_system_folder, spawn_size_calculator,
+    SortColumn, SortOrder, jump_to_regedit, open_system_folder, spawn_size_calculator,
     UninstallerViewMode,
 };
 use crate::tabs;
@@ -271,11 +271,7 @@ impl Default for PurgeCraftApp {
         let settings = load_settings();
         let temp_settings = settings.clone();
         let dark_mode = resolve_dark_mode(&settings.theme_mode);
-        let init_lang = if settings.language.to_ascii_lowercase().contains("english") {
-            crate::i18n::Language::English
-        } else {
-            crate::i18n::Language::Russian
-        };
+        let init_lang = crate::i18n::Language::from_label(&settings.language);
 
         let (size_tx, size_rx) = std::sync::mpsc::channel();
         let (win32_tx, win32_rx) = std::sync::mpsc::channel();
@@ -1192,7 +1188,13 @@ impl eframe::App for PurgeCraftApp {
                 self.bump_apps_generation();
             }
             let total_size: u64 = self.apps.iter().map(|a| a.size_bytes).sum();
-            self.status_msg = format!("{} программ, {}", self.apps.len(), format_size(total_size));
+            let lang = self.lang();
+            self.status_msg = format!(
+                "{} {}, {}",
+                self.apps.len(),
+                crate::i18n::t(lang, "программ", "programs"),
+                crate::types::format_size_lang(total_size, lang)
+            );
             ctx.request_repaint();
         }
 
@@ -1212,7 +1214,13 @@ impl eframe::App for PurgeCraftApp {
             self.apps.sort_by_key(|a| a.name.to_lowercase());
             self.bump_apps_generation();
             let total_size: u64 = self.apps.iter().map(|a| a.size_bytes).sum();
-            self.status_msg = format!("{} программ, {}", self.apps.len(), format_size(total_size));
+            let lang = self.lang();
+            self.status_msg = format!(
+                "{} {}, {}",
+                self.apps.len(),
+                crate::i18n::t(lang, "программ", "programs"),
+                crate::types::format_size_lang(total_size, lang)
+            );
             ctx.request_repaint();
         }
 
@@ -1741,7 +1749,11 @@ impl eframe::App for PurgeCraftApp {
                     }
                 };
 
-                let uninst_title = if self.settings.show_toolbar_labels { crate::i18n::tab_uninstaller(lang) } else { "Программы" };
+                let uninst_title = if self.settings.show_toolbar_labels {
+                    crate::i18n::tab_uninstaller(lang)
+                } else {
+                    crate::i18n::t(lang, "Программы", "Programs")
+                };
                 let uninst_btn = egui::Button::new(
                     RichText::new(uninst_title).strong().color(uninst_text)
                 )
