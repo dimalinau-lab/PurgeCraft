@@ -185,7 +185,11 @@ pub fn format_size_lang(bytes: u64, lang: crate::i18n::Language) -> String {
     let mb = bytes as f64 / (1024.0 * 1024.0);
     let (mb_unit, gb_unit) = match lang {
         crate::i18n::Language::Russian => ("МБ", "ГБ"),
-        crate::i18n::Language::English => ("MB", "GB"),
+        crate::i18n::Language::French => ("Mo", "Go"),
+        crate::i18n::Language::English
+        | crate::i18n::Language::Chinese
+        | crate::i18n::Language::Spanish
+        | crate::i18n::Language::Japanese => ("MB", "GB"),
     };
     if mb < 1000.0 {
         format!("{:.1} {}", mb, mb_unit)
@@ -195,7 +199,7 @@ pub fn format_size_lang(bytes: u64, lang: crate::i18n::Language) -> String {
 }
 
 pub fn format_size(bytes: u64) -> String {
-    format_size_lang(bytes, crate::i18n::Language::Russian)
+    format_size_lang(bytes, crate::i18n::Language::detect_system())
 }
 
 pub fn truncate_chars(s: &str, max_chars: usize) -> String {

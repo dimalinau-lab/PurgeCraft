@@ -1,17 +1,95 @@
-//! Localization module for PurgeCraft (Russian / English)
+//! Localization module for PurgeCraft (Russian / English / Simplified Chinese / French / Spanish / Japanese)
+
+use std::borrow::Cow;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Language {
     Russian,
     English,
+    Chinese,
+    French,
+    Spanish,
+    Japanese,
 }
 
 impl Language {
+    pub fn label(self) -> &'static str {
+        match self {
+            Language::Chinese => "简体中文 (Chinese)",
+            Language::English => "English",
+            Language::Russian => "Russian (Русский)",
+            Language::French => "Français (French)",
+            Language::Spanish => "Español (Spanish)",
+            Language::Japanese => "日本語 (Japanese)",
+        }
+    }
+
     pub fn from_label(s: &str) -> Self {
-        if s.to_lowercase().contains("en") {
-            Language::English
-        } else {
+        let lower = s.trim().to_lowercase();
+        if s.contains("中文")
+            || lower.contains("chinese")
+            || lower == "zh"
+            || lower.starts_with("zh-")
+            || lower.starts_with("zh_")
+            || lower == "cn"
+        {
+            Language::Chinese
+        } else if s.contains("日本語")
+            || lower.contains("japanese")
+            || lower == "ja"
+            || lower.starts_with("ja-")
+            || lower.starts_with("ja_")
+            || lower == "jp"
+        {
+            Language::Japanese
+        } else if lower.contains("français")
+            || lower.contains("french")
+            || lower == "fr"
+            || lower.starts_with("fr-")
+            || lower.starts_with("fr_")
+        {
+            Language::French
+        } else if lower.contains("español")
+            || lower.contains("spanish")
+            || lower == "es"
+            || lower.starts_with("es-")
+            || lower.starts_with("es_")
+        {
+            Language::Spanish
+        } else if s.contains("Русский")
+            || lower.contains("russian")
+            || lower == "ru"
+            || lower.starts_with("ru-")
+            || lower.starts_with("ru_")
+        {
             Language::Russian
+        } else {
+            Language::English
+        }
+    }
+
+    /// Detects the Windows user UI language and maps it to a supported PurgeCraft language.
+    pub fn detect_system() -> Self {
+        #[cfg(windows)]
+        {
+            #[link(name = "kernel32")]
+            extern "system" {
+                fn GetUserDefaultUILanguage() -> u16;
+            }
+            let lang_id = unsafe { GetUserDefaultUILanguage() };
+            let primary = lang_id & 0x03FF;
+            return match primary {
+                0x04 => Language::Chinese,
+                0x19 => Language::Russian,
+                0x0C => Language::French,
+                0x0A => Language::Spanish,
+                0x11 => Language::Japanese,
+                _ => Language::English,
+            };
+        }
+        #[cfg(not(windows))]
+        {
+            Language::English
         }
     }
 }
@@ -20,6 +98,173 @@ pub fn t(lang: Language, ru: &'static str, en: &'static str) -> &'static str {
     match lang {
         Language::Russian => ru,
         Language::English => en,
+        Language::Chinese => crate::i18n_zh::translate(en),
+        Language::French => crate::i18n_fr::translate(en),
+        Language::Spanish => crate::i18n_es::translate(en),
+        Language::Japanese => crate::i18n_ja::translate(en),
+    }
+}
+
+/// Localizes fixed Russian labels emitted by backend scanners/workers when displayed in UI.
+pub fn localize_runtime_str<'a>(lang: Language, s: &'a str) -> Cow<'a, str> {
+    if lang == Language::Russian {
+        return Cow::Borrowed(s);
+    }
+    let mapped = match (lang, s) {
+        // Startup sources
+        (Language::Chinese, "Реестр (Все пользователи)") => Some("注册表 (所有用户)"),
+        (Language::English, "Реестр (Все пользователи)") => Some("Registry (All Users)"),
+        (Language::French, "Реестр (Все пользователи)") => Some("Registre (Tous les utilisateurs)"),
+        (Language::Spanish, "Реестр (Все пользователи)") => Some("Registro (Todos los usuarios)"),
+        (Language::Japanese, "Реестр (Все пользователи)") => Some("レジストリ (すべてのユーザー)"),
+
+        (Language::Chinese, "Реестр (Все пользователи, x86)") => Some("注册表 (所有用户, x86)"),
+        (Language::English, "Реестр (Все пользователи, x86)") => Some("Registry (All Users, x86)"),
+        (Language::French, "Реестр (Все пользователи, x86)") => Some("Registre (Tous les utilisateurs, x86)"),
+        (Language::Spanish, "Реестр (Все пользователи, x86)") => Some("Registro (Todos los usuarios, x86)"),
+        (Language::Japanese, "Реестр (Все пользователи, x86)") => Some("レジストリ (すべてのユーザー, x86)"),
+
+        (Language::Chinese, "Реестр (Текущий пользователь)") => Some("注册表 (当前用户)"),
+        (Language::English, "Реестр (Текущий пользователь)") => Some("Registry (Current User)"),
+        (Language::French, "Реестр (Текущий пользователь)") => Some("Registre (Utilisateur actuel)"),
+        (Language::Spanish, "Реестр (Текущий пользователь)") => Some("Registro (Usuario actual)"),
+        (Language::Japanese, "Реестр (Текущий пользователь)") => Some("レジストリ (現在のユーザー)"),
+
+        (Language::Chinese, "Реестр RunOnce (Все пользователи)") => Some("注册表 RunOnce (所有用户)"),
+        (Language::English, "Реестр RunOnce (Все пользователи)") => Some("Registry RunOnce (All Users)"),
+        (Language::French, "Реестр RunOnce (Все пользователи)") => Some("Registre RunOnce (Tous les utilisateurs)"),
+        (Language::Spanish, "Реестр RunOnce (Все пользователи)") => Some("Registro RunOnce (Todos los usuarios)"),
+        (Language::Japanese, "Реестр RunOnce (Все пользователи)") => Some("レジストリ RunOnce (すべてのユーザー)"),
+
+        (Language::Chinese, "Реестр RunOnce (Текущий)") => Some("注册表 RunOnce (当前用户)"),
+        (Language::English, "Реестр RunOnce (Текущий)") => Some("Registry RunOnce (Current User)"),
+        (Language::French, "Реестр RunOnce (Текущий)") => Some("Registre RunOnce (Utilisateur actuel)"),
+        (Language::Spanish, "Реестр RunOnce (Текущий)") => Some("Registro RunOnce (Usuario actual)"),
+        (Language::Japanese, "Реестр RunOnce (Текущий)") => Some("レジストリ RunOnce (現在のユーザー)"),
+
+        (Language::Chinese, "Реестр RunOnce") => Some("注册表 RunOnce"),
+        (Language::English, "Реестр RunOnce") => Some("Registry RunOnce"),
+        (Language::French, "Реестр RunOnce") => Some("Registre RunOnce"),
+        (Language::Spanish, "Реестр RunOnce") => Some("Registro RunOnce"),
+        (Language::Japanese, "Реестр RunOnce") => Some("レジストリ RunOnce"),
+
+        (Language::Chinese, "Меню Пуск (Пользователь)") => Some("开始菜单 (当前用户)"),
+        (Language::English, "Меню Пуск (Пользователь)") => Some("Start Menu (Current User)"),
+        (Language::French, "Меню Пуск (Пользователь)") => Some("Menu Démarrer (Utilisateur)"),
+        (Language::Spanish, "Меню Пуск (Пользователь)") => Some("Menú Inicio (Usuario)"),
+        (Language::Japanese, "Меню Пуск (Пользователь)") => Some("スタートメニュー (現在のユーザー)"),
+
+        (Language::Chinese, "Меню Пуск (Все пользователи)") => Some("开始菜单 (所有用户)"),
+        (Language::English, "Меню Пуск (Все пользователи)") => Some("Start Menu (All Users)"),
+        (Language::French, "Меню Пуск (Все пользователи)") => Some("Menu Démarrer (Tous les utilisateurs)"),
+        (Language::Spanish, "Меню Пуск (Все пользователи)") => Some("Menú Inicio (Todos los usuarios)"),
+        (Language::Japanese, "Меню Пуск (Все пользователи)") => Some("スタートメニュー (すべてのユーザー)"),
+
+        (Language::Chinese, "Планировщик заданий") => Some("任务计划程序"),
+        (Language::English, "Планировщик заданий") => Some("Task Scheduler"),
+        (Language::French, "Планировщик заданий") => Some("Planificateur de tâches"),
+        (Language::Spanish, "Планировщик заданий") => Some("Programador de tareas"),
+        (Language::Japanese, "Планировщик заданий") => Some("タスクスケジューラ"),
+
+        // App metadata & fallback values
+        (Language::Chinese, "Магазин Windows") => Some("Windows 商店"),
+        (Language::English, "Магазин Windows") => Some("Windows Store"),
+        (Language::French, "Магазин Windows") => Some("Windows Store"),
+        (Language::Spanish, "Магазин Windows") => Some("Windows Store"),
+        (Language::Japanese, "Магазин Windows") => Some("Windows ストア"),
+
+        (Language::Chinese, "Неизвестно") => Some("未知"),
+        (Language::English, "Неизвестно") => Some("Unknown"),
+        (Language::French, "Неизвестно") => Some("Inconnu"),
+        (Language::Spanish, "Неизвестно") => Some("Desconocido"),
+        (Language::Japanese, "Неизвестно") => Some("不明"),
+
+        (Language::Chinese, "Не указана") => Some("未指定"),
+        (Language::English, "Не указана") => Some("Not specified"),
+        (Language::French, "Не указана") => Some("Non spécifié"),
+        (Language::Spanish, "Не указана") => Some("No especificado"),
+        (Language::Japanese, "Не указана") => Some("未指定"),
+
+        (Language::Chinese, "Другая") => Some("其他"),
+        (Language::English, "Другая") => Some("Other"),
+        (Language::French, "Другая") => Some("Autre"),
+        (Language::Spanish, "Другая") => Some("Otro"),
+        (Language::Japanese, "Другая") => Some("その他"),
+
+        // Batch uninstall queue statuses
+        (Language::Chinese, "Ожидает") => Some("等待中"),
+        (Language::English, "Ожидает") => Some("Pending"),
+        (Language::French, "Ожидает") => Some("En attente"),
+        (Language::Spanish, "Ожидает") => Some("Pendiente"),
+        (Language::Japanese, "Ожидает") => Some("待機中"),
+
+        (Language::Chinese, "Выполняется...") => Some("正在进行..."),
+        (Language::English, "Выполняется...") => Some("In progress..."),
+        (Language::French, "Выполняется...") => Some("En cours..."),
+        (Language::Spanish, "Выполняется...") => Some("En curso..."),
+        (Language::Japanese, "Выполняется...") => Some("実行中..."),
+
+        (Language::Chinese, "Пропущено") => Some("已跳过"),
+        (Language::English, "Пропущено") => Some("Skipped"),
+        (Language::French, "Пропущено") => Some("Ignoré"),
+        (Language::Spanish, "Пропущено") => Some("Omitido"),
+        (Language::Japanese, "Пропущено") => Some("スキップ"),
+
+        (Language::Chinese, "Завершено") => Some("已完成"),
+        (Language::English, "Завершено") => Some("Completed"),
+        (Language::French, "Завершено") => Some("Terminé"),
+        (Language::Spanish, "Завершено") => Some("Completado"),
+        (Language::Japanese, "Завершено") => Some("完了"),
+
+        // Tracker trace actions
+        (Language::Chinese, "Создана папка") => Some("已创建文件夹"),
+        (Language::English, "Создана папка") => Some("Folder Created"),
+        (Language::French, "Создана папка") => Some("Dossier créé"),
+        (Language::Spanish, "Создана папка") => Some("Carpeta creada"),
+        (Language::Japanese, "Создана папка") => Some("フォルダー作成"),
+
+        (Language::Chinese, "Создан файл") => Some("已创建文件"),
+        (Language::English, "Создан файл") => Some("File Created"),
+        (Language::French, "Создан файл") => Some("Fichier créé"),
+        (Language::Spanish, "Создан файл") => Some("Archivo creado"),
+        (Language::Japanese, "Создан файл") => Some("ファイル作成"),
+
+        (Language::Chinese, "Создан ключ реестра") => Some("已创建注册表项"),
+        (Language::English, "Создан ключ реестра") => Some("Registry Key Created"),
+        (Language::French, "Создан ключ реестра") => Some("Clé de Registre créée"),
+        (Language::Spanish, "Создан ключ реестра") => Some("Clave de Registro creada"),
+        (Language::Japanese, "Создан ключ реестра") => Some("レジストリキー作成"),
+
+        (Language::Chinese, "Запись реестра") => Some("注册表值"),
+        (Language::English, "Запись реестра") => Some("Registry Entry"),
+        (Language::French, "Запись реестра") => Some("Entrée de Registre"),
+        (Language::Spanish, "Запись реестра") => Some("Entrada de Registro"),
+        (Language::Japanese, "Запись реестра") => Some("レジストリエントリ"),
+
+        (Language::Chinese, "Сканирование завершено") => Some("扫描完成"),
+        (Language::English, "Сканирование завершено") => Some("Scan complete"),
+        (Language::French, "Сканирование завершено") => Some("Analyse terminée"),
+        (Language::Spanish, "Сканирование завершено") => Some("Análisis completado"),
+        (Language::Japanese, "Сканирование завершено") => Some("スキャン完了"),
+
+        (Language::Chinese, "Запускается сервис Монитора Установки...") => Some("正在启动安装监控服务..."),
+        (Language::English, "Запускается сервис Монитора Установки...") => Some("Starting Install Monitor service..."),
+        (Language::French, "Запускается сервис Монитора Установки...") => Some("Démarrage du moniteur d'installation..."),
+        (Language::Spanish, "Запускается сервис Монитора Установки...") => Some("Iniciando el monitor de instalación..."),
+        (Language::Japanese, "Запускается сервис Монитора Установки...") => Some("インストール監視サービスを開始中..."),
+
+        (Language::Chinese, "Монитор установки запущен") => Some("安装监控已启动"),
+        (Language::English, "Монитор установки запущен") => Some("Install Monitor started"),
+        (Language::French, "Монитор установки запущен") => Some("Moniteur d'installation démarré"),
+        (Language::Spanish, "Монитор установки запущен") => Some("Monitor de instalación iniciado"),
+        (Language::Japanese, "Монитор установки запущен") => Some("インストール監視を開始しました"),
+
+        _ => None,
+    };
+    if let Some(m) = mapped {
+        Cow::Borrowed(m)
+    } else {
+        Cow::Borrowed(s)
     }
 }
 
@@ -368,5 +613,42 @@ pub fn startup_impact_low(lang: Language) -> &'static str {
 
 pub fn startup_impact_none(lang: Language) -> &'static str {
     t(lang, "Не измерено", "Not measured")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_language_from_label_and_translations() {
+        for lang in [
+            Language::Chinese,
+            Language::English,
+            Language::Russian,
+            Language::French,
+            Language::Spanish,
+            Language::Japanese,
+        ] {
+            assert_eq!(Language::from_label(lang.label()), lang);
+        }
+        assert_eq!(Language::from_label("zh-CN"), Language::Chinese);
+        assert_eq!(Language::from_label("fr-FR"), Language::French);
+        assert_eq!(Language::from_label("es-ES"), Language::Spanish);
+        assert_eq!(Language::from_label("ja-JP"), Language::Japanese);
+
+        assert_eq!(tab_uninstaller(Language::Chinese), "程序 (Ctrl+1)");
+        assert_eq!(tab_uninstaller(Language::French), "Programmes (Ctrl+1)");
+        assert_eq!(tab_uninstaller(Language::Spanish), "Programas (Ctrl+1)");
+        assert_eq!(tab_uninstaller(Language::Japanese), "プログラム (Ctrl+1)");
+
+        assert_eq!(
+            localize_runtime_str(Language::Japanese, "Планировщик заданий").as_ref(),
+            "タスクスケジューラ"
+        );
+        assert_eq!(
+            localize_runtime_str(Language::French, "Магазин Windows").as_ref(),
+            "Windows Store"
+        );
+    }
 }
 
