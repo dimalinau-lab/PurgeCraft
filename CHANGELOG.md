@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.3.1] - 2026-12-25
+
+### Исправления
+- После снятия последней отметки фильтр «Новое» исчезает. Если он был открыт, программа возвращается к списку «Все». После перезапуска фильтр остаётся скрытым до появления новых программ.
+- В открытом фильтре «Новое» кнопка «Все просмотрены» теперь есть и рядом со счётчиком, если хватает места. На узком окне используйте кнопку внизу. Она снимает все отметки, включая скрытые поиском.
+
+### Fixed
+- Clearing the last unread mark hides the New filter and returns its view to All. The filter stays hidden after restart until new programs appear.
+- In the New view, Mark all seen also appears next to the counter when space permits. The bottom button remains available in narrow windows. Both actions include programs hidden by search.
+
+---
+
 ## [1.3.0] - 2026-12-25
 
 ### Что нового

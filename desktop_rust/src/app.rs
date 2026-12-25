@@ -800,15 +800,26 @@ impl PurgeCraftApp {
         self.recent_popup_open = false;
     }
 
+    fn close_empty_recent_view(&mut self) {
+        if self.apps.iter().any(|a| a.is_new) {
+            return;
+        }
+        self.recent_popup_open = false;
+        if self.category == AppCategory::New {
+            self.category = AppCategory::All;
+            self.selected_app_idx = None;
+            self.drive_filter = None;
+            self.search_query.clear();
+        }
+    }
+
     pub fn mark_seen(&mut self, only: Option<&str>) {
         if self.is_refreshing { return; }
         match self.history.dismiss(&mut self.apps, only) {
             Ok(()) => {
                 self.history_error = None;
                 self.bump_apps_generation();
-                if !self.apps.iter().any(|a| a.is_new) {
-                    self.recent_popup_open = false;
-                }
+                self.close_empty_recent_view();
             }
             Err(err) => self.history_error = Some(err.to_string()),
         }
@@ -827,6 +838,7 @@ impl PurgeCraftApp {
                 self.history = history;
                 self.history_error = None;
                 self.recent_popup_open = self.settings.popup_recent && added > 0;
+                self.close_empty_recent_view();
             }
             Err(err) => self.history_error = Some(err.to_string()),
         }
@@ -2117,8 +2129,9 @@ impl eframe::App for PurgeCraftApp {
                         }
                     });
 
-                    if self.settings.show_recent_in_toolbar {
-                        let count = self.apps.iter().filter(|a| a.is_new).count();
+                    let count = self.apps.iter().filter(|a| a.is_new).count();
+                    let active = self.category == AppCategory::New;
+                    if self.settings.show_recent_in_toolbar && (count > 0 || active || self.history_error.is_some()) {
                         let name = crate::i18n::t(lang, "Новое", "New");
                         let title = if self.is_refreshing {
                             format!("{name} (…)")
@@ -2127,12 +2140,16 @@ impl eframe::App for PurgeCraftApp {
                         } else {
                             format!("{name} ({count})")
                         };
-                        let active = self.category == AppCategory::New;
                         let mut label = RichText::new(title);
                         if count > 0 { label = label.strong().color(Color32::from_rgb(222, 155, 22)); }
                         if ui.selectable_label(active, label)
-                            .on_hover_text(crate::i18n::t(lang, "Показать непросмотренные программы", "Show unseen programs")).clicked() {
+                            .on_hover_text(crate::i18n::t(lang, "Фильтр не снимает отметки. Нажмите «Все просмотрены», чтобы убрать их.", "Filtering keeps the marks. Click Mark all seen to clear them.")).clicked() {
                             if active { self.category = AppCategory::All; } else { self.show_new_apps(); }
+                        }
+                        if active && count > 0 && !self.is_refreshing && ui.available_width() > 350.0
+                            && ui.button(crate::i18n::t(lang, "Все просмотрены", "Mark all seen"))
+                                .on_hover_text(crate::i18n::t(lang, "Снять все отметки, включая скрытые поиском", "Clear all marks, including hidden search results")).clicked() {
+                            self.mark_seen(None);
                         }
                     }
 

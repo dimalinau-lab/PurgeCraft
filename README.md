@@ -55,7 +55,7 @@ Windows Widgets cache, Windows Update SIH traces and browser or installer report
 
 ### Reviewing new programs
 
-**New** shows programs first detected since the initial scan and still awaiting review. It clears the search and drive filter when opened. The **Detected** column sorts by first detection time. Hover over the date to see the time. **Review new** shows the source and version. Mark one program as seen there, in the sidebar or from the context menu. **Mark all seen** applies to all currently listed programs, including those outside the active filter. Closing the review keeps unread marks. Automatic popups appear only on fresh detections and can be disabled in settings.
+**New** shows programs first detected since the initial scan and still awaiting review. It clears the search and drive filter when opened. The **Detected** column sorts by first detection time. Hover over the date to see the time. **Review new** shows the source and version. Mark one program as seen there, in the sidebar or from the context menu. **Mark all seen** applies to all currently listed programs, including those outside the active filter. After the last mark is cleared, the New filter disappears and its view returns to All. Closing the review keeps unread marks. Automatic popups appear only on fresh detections and can be disabled in settings.
 
 The first scan waits for Win32, Microsoft Store and portable results. The local history file `known_apps.v2.json` lives beside the executable and imports the previous `known_apps.json` without changing it. Keep the new file when moving the executable. A detection time is when PurgeCraft first saw an entry. Reinstalling with the same identity keeps the existing review status.
 
@@ -129,7 +129,7 @@ PurgeCraft написан на чистом Rust с прямым использ�
 
 Фильтр **«Новое»** показывает программы, которые PurgeCraft впервые обнаружил после начальной проверки и которые вы ещё не отметили просмотренными. При входе сбрасываются поиск и фильтр диска. Нажмите «Найдено» для сортировки по времени обнаружения. Наведите указатель на дату, чтобы увидеть время. Дата установки остаётся в карточке программы.
 
-Внизу окна нажмите **«Обзор новых»**, чтобы увидеть источник и версию. Снять одну отметку можно в обзоре, в боковой панели или через правую кнопку мыши. «Все просмотрены» снимает отметки со всего текущего списка, включая скрытые фильтром записи. Если просто закрыть обзор, отметки сохранятся. Автоматический обзор появляется только при новых обнаружениях. Его можно отключить в настройках деинсталлятора.
+Внизу окна нажмите **«Обзор новых»**, чтобы увидеть источник и версию. Снять одну отметку можно в обзоре, в боковой панели или через правую кнопку мыши. «Все просмотрены» снимает отметки со всего текущего списка, включая скрытые фильтром записи. В открытом фильтре «Новое» кнопка «Все просмотрены» также доступна рядом со счётчиком, если хватает места. После снятия последней отметки фильтр исчезает, а из «Нового» программа возвращается к списку «Все». Если просто закрыть обзор, отметки сохранятся. Автоматический обзор появляется только при новых обнаружениях. Его можно отключить в настройках деинсталлятора.
 
 Первый запуск учитывает Win32, Microsoft Store и portable-программы. История хранится рядом с EXE в `known_apps.v2.json`. Старый `known_apps.json` используется для переноса данных и остаётся без изменений. При переносе программы скопируйте и новый файл истории. Повторная установка с тем же идентификатором сохраняет прежний статус.
 

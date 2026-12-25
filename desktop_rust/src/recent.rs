@@ -273,6 +273,32 @@ mod tests {
     }
 
     #[test]
+    fn reviewed_steam_and_portable_stay_hidden_after_restart() {
+        let dir = Fixture::new();
+        let path = dir.0.join("known_apps.json");
+        let v2 = dir.0.join("known_apps.v2.json");
+        let mut apps = vec![sample("existing")];
+        History::sync_at(&mut apps, &path).unwrap();
+        let mut game = sample("Steam App 42");
+        game.source_badge = "[Steam]".into();
+        let mut tool = sample("portable_tool.exe");
+        tool.source_badge = "[Portable]".into();
+        apps.extend([game, tool]);
+        let (mut h, added) = History::sync_at(&mut apps, &path).unwrap();
+        assert_eq!(added, 2);
+        h.dismiss_at(&mut apps, None, &v2).unwrap();
+
+        apps.reverse();
+        apps[0].id = apps[0].id.to_uppercase();
+        apps[1].version = "2".into();
+        apps.push(sample("later"));
+        let (_, added) = History::sync_at(&mut apps, &path).unwrap();
+        assert_eq!(added, 1);
+        assert!(apps[3].is_new);
+        assert!(apps[..3].iter().all(|a| !a.is_new));
+    }
+
+    #[test]
     fn legacy_snapshot_excludes_late_sources_from_first_notification() {
         let dir = Fixture::new();
         let path = dir.0.join("known_apps.json");
