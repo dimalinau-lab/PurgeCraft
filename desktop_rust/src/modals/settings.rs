@@ -280,10 +280,10 @@ pub fn render_settings_modal(app: &mut PurgeCraftApp, ctx: &egui::Context) {
                         });
 
                         ui.add_space(10.0);
-                        ui.label(RichText::new(crate::i18n::t(lang, "Недавно установленные программы:", "Recently installed programs:")).strong());
-                        ui.checkbox(&mut app.temp_settings.highlight_recent, crate::i18n::t(lang, "Подсвечивать недавно установленные программы", "Highlight recently installed programs"));
-                        ui.checkbox(&mut app.temp_settings.popup_recent, crate::i18n::t(lang, "Показывать всплывающее окно с недавно установленными программами", "Show popup window for recently installed programs"));
-                        ui.checkbox(&mut app.temp_settings.show_recent_in_toolbar, crate::i18n::t(lang, "Отображать в дополнительной панели инструментов", "Display in secondary toolbar"));
+                        ui.label(RichText::new(crate::i18n::t(lang, "Новые программы:", "New programs:")).strong());
+                        ui.checkbox(&mut app.temp_settings.highlight_recent, crate::i18n::t(lang, "Подсвечивать непросмотренные программы и показывать их первыми", "Highlight unseen programs and show them first"));
+                        ui.checkbox(&mut app.temp_settings.popup_recent, crate::i18n::t(lang, "Открывать обзор при обнаружении новых программ", "Open the review when new programs are detected"));
+                        ui.checkbox(&mut app.temp_settings.show_recent_in_toolbar, crate::i18n::t(lang, "Показывать фильтр «Новое» на панели", "Show the New filter on the toolbar"));
 
                         ui.add_space(10.0);
                         ui.label(RichText::new(crate::i18n::t(lang, "Мастер удаления", "Removal Wizard")).strong());

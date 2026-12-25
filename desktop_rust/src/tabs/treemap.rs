@@ -46,7 +46,7 @@ pub fn render_disk_treemap(app: &mut PurgeCraftApp, ui: &mut egui::Ui, filtered_
                     ui.label(
                         RichText::new(format!(
                             "{}: {}",
-                            crate::i18n::t(lang, "Всего занято", "Total used"),
+                            crate::i18n::t(lang, "Оценка", "Estimated total"),
                             format_size_lang(total_bytes, lang)
                         ))
                         .strong()
@@ -114,7 +114,7 @@ pub fn render_disk_treemap(app: &mut PurgeCraftApp, ui: &mut egui::Ui, filtered_
     egui::ScrollArea::vertical().show(ui, |ui| {
         let avail_w = ui.available_width();
         let cols = if avail_w > 900.0 { 3 } else if avail_w > 550.0 { 2 } else { 1 };
-        let card_w = (avail_w - (cols as f32 - 1.0) * 10.0) / cols as f32;
+        let card_w = (avail_w - (cols as f32 - 1.0) * ui.spacing().item_spacing.x) / cols as f32;
 
         let rows = sized_apps.len().div_ceil(cols);
 
@@ -158,7 +158,8 @@ pub fn render_disk_treemap(app: &mut PurgeCraftApp, ui: &mut egui::Ui, filtered_
                         .rounding(8.0)
                         .inner_margin(10.0)
                         .show(ui, |ui| {
-                            ui.set_width(card_w - 4.0);
+                            // Each side has a 10 pt margin and up to 2 pt of stroke.
+                            ui.set_width((card_w - 24.0).floor());
 
                             ui.vertical(|ui| {
                                 // Title & Badge
@@ -238,8 +239,6 @@ pub fn render_disk_treemap(app: &mut PurgeCraftApp, ui: &mut egui::Ui, filtered_
                                 });
                             });
                         });
-
-                    ui.add_space(6.0);
                 }
             });
             ui.add_space(8.0);

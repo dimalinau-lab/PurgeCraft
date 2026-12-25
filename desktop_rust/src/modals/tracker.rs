@@ -50,8 +50,8 @@ pub fn render_tracker_modal(app: &mut PurgeCraftApp, ctx: &egui::Context) {
                     ui.add_space(6.0);
                     ui.label(crate::i18n::t(
                         lang,
-                        "PurgeCraft зафиксирует снимок реестра и файловой системы до установки, запустит инсталлятор, а затем определит все добавленные ключи, ветки и папки. Это гарантирует 100% чистое удаление в будущем.",
-                        "PurgeCraft will take a snapshot of the registry and filesystem before installation, run the installer, and then record all added keys, entries, and folders. This ensures 100% clean uninstallation in the future."
+                        "PurgeCraft зафиксирует снимок реестра и файловой системы до установки, запустит инсталлятор, а затем определит обнаруженные изменения. Перед удалением проверьте список, в него могут попасть изменения других программ.",
+                        "PurgeCraft will take a snapshot of the registry and filesystem before installation, run the installer, and then record detected changes. Review them before removal because other applications may have made some of them."
                     ));
                     ui.add_space(12.0);
 

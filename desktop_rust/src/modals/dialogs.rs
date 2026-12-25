@@ -5,7 +5,7 @@ use eframe::egui::{self, Color32, RichText, Vec2, Stroke};
 use crate::app::PurgeCraftApp;
 use crate::scanner::{
     self, InstalledApp, LeftoverTrace, TracedApp,
-    scan_leftovers, add_startup_item, scan_startup_items, delete_startup_item, pick_file_dialog, save_traced_apps, save_known_apps,
+    scan_leftovers, add_startup_item, scan_startup_items, delete_startup_item, pick_file_dialog, save_traced_apps,
 };
 use crate::types::{WizardPhase, format_size_lang, truncate_chars};
 
@@ -576,58 +576,8 @@ pub fn render_dialogs(app: &mut PurgeCraftApp, ctx: &egui::Context) {
         }
     }
 
-    // 7. Recently Installed Apps Popup (popup_recent == true)
     if app.recent_popup_open {
-        let recent_apps: Vec<InstalledApp> = app.apps.iter().filter(|a| a.is_new).cloned().collect();
-        if recent_apps.is_empty() {
-            app.recent_popup_open = false;
-        } else {
-            super::show_confirm_window(
-                ctx,
-                "dlg_recent_popup",
-                crate::i18n::t(lang, "Недавно установленные программы", "Recently Installed Programs"),
-                egui::vec2(480.0, 290.0),
-                egui::vec2(320.0, 200.0),
-                |ui| {
-                    ui.heading(crate::i18n::t(lang, "Обнаружены новые программы", "New Programs Detected"));
-                    ui.add_space(4.0);
-                    ui.label(crate::i18n::t(
-                        lang,
-                        "Следующие приложения появились со времени последнего запуска:",
-                        "The following applications were installed since the last launch:",
-                    ));
-                    ui.add_space(6.0);
-                    let scroll_h = super::fill_scroll_height(ui, 44.0, 90.0);
-                    egui::ScrollArea::vertical().max_height(scroll_h).auto_shrink([false, false]).show(ui, |ui| {
-                        for a in &recent_apps {
-                            ui.horizontal(|ui| {
-                                ui.label(RichText::new(&a.name).strong().color(Color32::from_rgb(234, 179, 8)));
-                                if !a.publisher.is_empty() {
-                                    ui.label(RichText::new(format!("({})", a.publisher)).small().color(Color32::GRAY));
-                                }
-                            });
-                        }
-                    });
-                    ui.add_space(8.0);
-                    ui.horizontal(|ui| {
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.button(crate::i18n::t(lang, "Закрыть", "Close")).clicked() {
-                                app.recent_popup_open = false;
-                            }
-                            if ui.button(crate::i18n::t(lang, "Снять отметку «Новое»", "Dismiss \"New\" marks")).clicked() {
-                                save_known_apps(&app.apps);
-                                for a in &mut app.apps {
-                                    a.is_new = false;
-                                }
-                                app.bump_apps_generation();
-                                app.new_apps_count = 0;
-                                app.recent_popup_open = false;
-                            }
-                        });
-                    });
-                },
-            );
-        }
+        render_recent(app, ctx);
     }
 
     // 8. S18/S19 Related / Dependent Packages Prompt
@@ -941,5 +891,62 @@ pub fn render_dialogs(app: &mut PurgeCraftApp, ctx: &egui::Context) {
                 },
             );
         }
+    }
+}
+
+fn render_recent(app: &mut PurgeCraftApp, ctx: &egui::Context) {
+    use crate::i18n::t;
+    let lang = app.lang();
+    let mut recent: Vec<_> = app.apps.iter().filter(|a| a.is_new)
+        .map(|a| (a, app.history.detected(a).unwrap_or("—"))).collect();
+    if recent.is_empty() {
+        app.recent_popup_open = false;
+        return;
+    }
+    recent.sort_by_key(|(_, date)| std::cmp::Reverse(*date));
+    let mut dismiss = None;
+    let mut all = false;
+    let mut open_list = false;
+    let mut close = false;
+    let title = format!("{} ({})", t(lang, "Новые программы", "New programs"), recent.len());
+    super::show_confirm_window(ctx, "dlg_recent_popup", title,
+        egui::vec2(640.0, 420.0), egui::vec2(380.0, 260.0), |ui| {
+            ui.label(t(lang, "Указано время первого обнаружения. Закрытие окна сохранит отметки.",
+                "Times show first detection. Closing this window keeps the marks."));
+            if let Some(err) = &app.history_error {
+                ui.colored_label(Color32::LIGHT_RED, err);
+            }
+            ui.add_space(6.0);
+            let height = super::fill_scroll_height(ui, 60.0, 90.0);
+            egui::ScrollArea::vertical().max_height(height).auto_shrink([false,false]).show(ui, |ui| {
+                for (a, date) in &recent {
+                    ui.push_id(crate::recent::key(a), |ui| {
+                        super::split_row(ui, |ui| {
+                            if ui.button(t(lang, "Просмотрено", "Mark seen")).clicked() {
+                                dismiss = Some(crate::recent::key(a));
+                            }
+                        }, |ui| {
+                            ui.add(egui::Label::new(RichText::new(&a.name).strong()).truncate()).on_hover_text(&a.name);
+                            let source = if a.source_badge.is_empty() { "Win32" } else { a.source_badge.trim_matches(['[', ']']) };
+                            ui.add(egui::Label::new(RichText::new(format!("{date}  •  {source}  {}", a.version)).small().weak()).truncate());
+                        });
+                    });
+                    ui.separator();
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
+                open_list = ui.button(t(lang, "Показать в списке", "Show in list")).clicked();
+                all = ui.button(t(lang, "Все просмотрены", "Mark all seen")).clicked();
+                close = ui.button(t(lang, "Закрыть", "Close")).clicked();
+            });
+        });
+    if let Some(id) = dismiss {
+        app.mark_seen(Some(&id));
+    } else if all {
+        app.mark_seen(None);
+    } else if open_list {
+        app.show_new_apps();
+    } else if close {
+        app.recent_popup_open = false;
     }
 }

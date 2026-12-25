@@ -10,6 +10,39 @@ use crate::cleaner::{
 // 1. System Deep Clean Modal
 // ============================================================================
 
+pub(super) fn review_cleanup<'a>(
+    ui: &mut egui::Ui,
+    lang: crate::i18n::Language,
+    reviewing: &mut bool,
+    files: usize,
+    bytes: u64,
+    names: impl Iterator<Item = &'a str>,
+) -> bool {
+    use crate::i18n::t;
+    ui.heading(t(lang, "Подтвердите очистку", "Confirm cleanup"));
+    ui.label(t(lang,
+        "Файлы будут удалены без корзины. Состав папок мог измениться после сканирования.",
+        "Files will bypass the Recycle Bin. Folder contents may have changed since scanning."));
+    ui.strong(format!("{} {} • {}", t(lang, "Файлов:", "Files:"), files, format_size_lang(bytes, lang)));
+    egui::ScrollArea::vertical().max_height((ui.available_height() - 48.0).max(40.0)).show(ui, |ui| {
+        for name in names {
+            ui.label(name);
+        }
+    });
+    ui.separator();
+    ui.horizontal_wrapped(|ui| {
+        if ui.button(t(lang, "Отмена", "Cancel")).clicked() {
+            *reviewing = false;
+        }
+        let confirm = ui.add_enabled(files > 0, egui::Button::new(
+            t(lang, "Удалить без корзины", "Delete permanently"))).clicked();
+        if confirm {
+            *reviewing = false;
+        }
+        confirm
+    }).inner
+}
+
 pub fn render_system_clean_modal(app: &mut PurgeCraftApp, ctx: &egui::Context) {
     if !app.system_clean_modal_open {
         return;
@@ -37,13 +70,19 @@ pub fn render_system_clean_modal(app: &mut PurgeCraftApp, ctx: &egui::Context) {
         "modal_system_clean",
         crate::i18n::t(lang, "Очистка системы Windows", "Windows System Clean"),
         None,
-        egui::vec2(720.0, 480.0),
+        egui::vec2(780.0, 570.0),
         egui::vec2(400.0, 300.0),
         true,
         is_detached,
         app.dark_mode,
         lang,
         |ui, active_ctx| {
+            if app.system_clean_review {
+                do_clean = review_cleanup(ui, lang, &mut app.system_clean_review,
+                    total_selected_files, total_selected_bytes,
+                    app.system_clean_items.iter().filter(|i| i.selected && i.file_count > 0).map(|i| i.display_name(lang)));
+                return;
+            }
             if app.system_clean_is_busy {
                 ui.horizontal(|ui| {
                     ui.spinner();
@@ -51,11 +90,12 @@ pub fn render_system_clean_modal(app: &mut PurgeCraftApp, ctx: &egui::Context) {
                 });
                 ui.add_space(4.0);
                 active_ctx.request_repaint_after(std::time::Duration::from_millis(100));
+                return;
             }
             ui.label(crate::i18n::t(
                 lang,
-                "Безопасное удаление устаревших загрузок Windows Update, дампов падений WER, миниатюр Проводника и системных временных файлов.",
-                "Safely remove outdated Windows Update downloads, WER crash dumps, Explorer thumbnails, and temporary system files."
+                "В Temp учитываются файлы старше 24 часов. Не очищайте загрузки Windows Update во время обновления системы.",
+                "Only Temp files older than 24 hours are included. Avoid cleaning Windows Update downloads during updates."
             ));
             ui.add_space(8.0);
 
@@ -77,27 +117,26 @@ pub fn render_system_clean_modal(app: &mut PurgeCraftApp, ctx: &egui::Context) {
                 .rounding(6.0)
                 .inner_margin(10.0)
                 .show(ui, |ui| {
+                    use crate::i18n::t;
+                    ui.set_min_width(ui.available_width());
+                    let found: u64 = app.system_clean_items.iter().map(|i| i.size_bytes).sum();
                     ui.horizontal_wrapped(|ui| {
-                        let selected_summary = format!(
-                            "{}: {} {} • {}",
-                            crate::i18n::t(lang, "Выбрано", "Selected"),
-                            total_selected_files,
-                            crate::i18n::t(lang, "файлов", "files"),
-                            format_size_lang(total_selected_bytes, lang)
-                        );
-                        ui.label(RichText::new(selected_summary).strong());
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.add_enabled(!app.system_clean_is_busy, egui::Button::new(crate::i18n::t(lang, "Снять выбор", "Deselect All"))).clicked() {
-                                for item in &mut app.system_clean_items {
-                                    item.selected = false;
-                                }
-                            }
-                            if ui.add_enabled(!app.system_clean_is_busy, egui::Button::new(crate::i18n::t(lang, "Выбрать все", "Select All"))).clicked() {
-                                for item in &mut app.system_clean_items {
-                                    item.selected = true;
-                                }
-                            }
-                        });
+                        ui.strong(format!("{} {}   •   {} {} ({} {})",
+                            t(lang, "Найдено:", "Found:"), format_size_lang(found, lang),
+                            t(lang, "Выбрано:", "Selected:"), format_size_lang(total_selected_bytes, lang),
+                            total_selected_files, t(lang, "файлов", "files")));
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.button(t(lang, "Выбрать все", "Select all")).clicked() {
+                            for item in &mut app.system_clean_items { item.selected = true; }
+                        }
+                        if ui.button(t(lang, "Снять выбор", "Deselect all")).clicked() {
+                            for item in &mut app.system_clean_items { item.selected = false; }
+                        }
+                        if ui.add_enabled(app.system_clean_items.iter().any(|i| i.is_web_cache()),
+                            egui::Button::new(t(lang, "Только браузеры и приложения", "Browsers and apps only"))).clicked() {
+                            for item in &mut app.system_clean_items { item.selected = item.is_web_cache(); }
+                        }
                     });
                 });
 
@@ -106,6 +145,9 @@ pub fn render_system_clean_modal(app: &mut PurgeCraftApp, ctx: &egui::Context) {
             // Table of items
             let list_h = super::fill_scroll_height(ui, 48.0, 90.0);
             egui::ScrollArea::vertical().max_height(list_h).auto_shrink([false, false]).show(ui, |ui| {
+                if app.system_clean_items.is_empty() {
+                    ui.label(crate::i18n::t(lang, "Доступных файлов для очистки нет.", "No eligible files found."));
+                }
                 for item in &mut app.system_clean_items {
                     let card_bg = if app.dark_mode {
                         Color32::from_rgb(24, 24, 27)
@@ -153,6 +195,13 @@ pub fn render_system_clean_modal(app: &mut PurgeCraftApp, ctx: &egui::Context) {
                                         },
                                     );
                                     ui.label(RichText::new(item.display_desc(lang)).size(11.0).color(Color32::GRAY));
+                                    let label = format!("{} ({})", crate::i18n::t(lang, "Пути", "Paths"), item.paths.len());
+                                    egui::CollapsingHeader::new(label).id_salt(("clean_paths", &item.id))
+                                        .show(ui, |ui| {
+                                            for path in &item.paths {
+                                                ui.add(egui::Label::new(path.to_string_lossy()).wrap().selectable(true));
+                                            }
+                                        });
                                 });
                             });
                         });
@@ -176,10 +225,10 @@ pub fn render_system_clean_modal(app: &mut PurgeCraftApp, ctx: &egui::Context) {
 
                     let clean_label = format!("{} ({})", crate::i18n::t(lang, "Очистить выбранное", "Clean Selected"), format_size_lang(total_selected_bytes, lang));
                     let clean_btn = egui::Button::new(RichText::new(clean_label).strong().color(Color32::WHITE))
-                        .fill(if total_selected_bytes > 0 && !app.system_clean_is_busy { Color32::from_rgb(220, 38, 38) } else { Color32::from_rgb(100, 116, 139) });
+                        .fill(if total_selected_files > 0 && !app.system_clean_is_busy { Color32::from_rgb(220, 38, 38) } else { Color32::from_rgb(100, 116, 139) });
 
-                    if ui.add_enabled(total_selected_bytes > 0 && !app.system_clean_is_busy, clean_btn).clicked() {
-                        do_clean = true;
+                    if ui.add_enabled(total_selected_files > 0 && !app.system_clean_is_busy, clean_btn).clicked() {
+                        app.system_clean_review = true;
                     }
                 });
             });
@@ -237,6 +286,12 @@ pub fn render_dev_clean_modal(app: &mut PurgeCraftApp, ctx: &egui::Context) {
         app.dark_mode,
         lang,
         |ui, active_ctx| {
+            if app.dev_clean_review {
+                do_clean = review_cleanup(ui, lang, &mut app.dev_clean_review,
+                    total_selected_files, total_selected_bytes,
+                    app.dev_clean_items.iter().filter(|i| i.selected && i.file_count > 0).map(|i| i.display_name(lang)));
+                return;
+            }
             if app.dev_clean_is_busy {
                 ui.horizontal(|ui| {
                     ui.spinner();
@@ -244,6 +299,7 @@ pub fn render_dev_clean_modal(app: &mut PurgeCraftApp, ctx: &egui::Context) {
                 });
                 ui.add_space(4.0);
                 active_ctx.request_repaint_after(std::time::Duration::from_millis(100));
+                return;
             }
             ui.label(crate::i18n::t(
                 lang,
@@ -376,10 +432,10 @@ pub fn render_dev_clean_modal(app: &mut PurgeCraftApp, ctx: &egui::Context) {
 
                     let clean_label = format!("{} ({})", crate::i18n::t(lang, "Очистить выбранные кэши", "Clean Selected Caches"), format_size_lang(total_selected_bytes, lang));
                     let clean_btn = egui::Button::new(RichText::new(clean_label).strong().color(Color32::WHITE))
-                        .fill(if total_selected_bytes > 0 && !app.dev_clean_is_busy { Color32::from_rgb(16, 185, 129) } else { Color32::from_rgb(100, 116, 139) });
+                        .fill(if total_selected_files > 0 && !app.dev_clean_is_busy { Color32::from_rgb(16, 185, 129) } else { Color32::from_rgb(100, 116, 139) });
 
-                    if ui.add_enabled(total_selected_bytes > 0 && !app.dev_clean_is_busy, clean_btn).clicked() {
-                        do_clean = true;
+                    if ui.add_enabled(total_selected_files > 0 && !app.dev_clean_is_busy, clean_btn).clicked() {
+                        app.dev_clean_review = true;
                     }
                 });
             });

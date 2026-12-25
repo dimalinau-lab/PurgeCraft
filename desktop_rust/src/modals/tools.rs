@@ -3,12 +3,43 @@ use eframe::egui::{self, Color32, RichText, Vec2, Stroke};
 use crate::app::PurgeCraftApp;
 use crate::types::{format_size_lang, open_system_folder};
 use crate::scanner::{
-    scan_shader_caches, clear_shader_cache_targets,
     scan_path_entries, clean_path_entries,
     scan_portable_apps, delete_portable_app, pick_folder_dialog,
     scan_winget_packages, upgrade_winget_package, uninstall_winget_package,
     PortableApp,
 };
+
+impl PurgeCraftApp {
+    pub(crate) fn start_shader_job(&mut self, clean: bool) {
+        if self.shader_job.is_some() {
+            return;
+        }
+        let previous = self.shader_locations.clone();
+        self.shader_clean_msg = None;
+        self.shader_job = Some(std::thread::spawn(move || {
+            crate::scanner::refresh_shaders(&previous, clean)
+        }));
+    }
+
+    pub(crate) fn poll_shader_job(&mut self, ctx: &egui::Context) {
+        let Some(job) = &self.shader_job else { return };
+        if !job.is_finished() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(80));
+            return;
+        }
+        let lang = self.lang();
+        let msg = match self.shader_job.take().unwrap().join() {
+            Ok(result) => {
+                self.shader_locations = result.locations;
+                let Some(stats) = result.cleaned else { return };
+                stats.summary(lang)
+            }
+            Err(_) => crate::i18n::t(lang, "Ошибка обработки кэша GPU", "GPU cache operation failed").to_owned(),
+        };
+        self.status_msg = msg.clone();
+        self.shader_clean_msg = Some(msg);
+    }
+}
 
 pub fn render_shader_modal(app: &mut PurgeCraftApp, ctx: &egui::Context) {
     if !app.shader_modal_open {
@@ -47,8 +78,8 @@ pub fn render_shader_modal(app: &mut PurgeCraftApp, ctx: &egui::Context) {
         |ui, _active_ctx| {
             ui.label(crate::i18n::t(
                 lang,
-                "Игры и графические приложения компилируют шейдеры в системные папки драйверов (DirectX, NVIDIA, AMD). Со временем эти кэши разрастаются до десятков гигабайтов и не удаляются автоматически.",
-                "Games and graphics applications compile shaders into driver system directories (DirectX, NVIDIA, AMD). Over time, these caches grow to tens of gigabytes and are not automatically removed."
+                "Закройте игры перед очисткой. При следующем запуске возможны задержки, пока шейдеры компилируются заново.",
+                "Close games before cleaning. Games may stutter while shaders recompile on the next launch."
             ));
             ui.add_space(8.0);
 
@@ -63,6 +94,21 @@ pub fn render_shader_modal(app: &mut PurgeCraftApp, ctx: &egui::Context) {
                 ui.add_space(8.0);
             }
 
+            if app.shader_job.is_some() {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(crate::i18n::t(lang, "Обработка кэша…", "Processing cache…"));
+                });
+                return;
+            }
+
+            if app.shader_review {
+                do_clean = super::cleaners::review_cleanup(ui, lang, &mut app.shader_review,
+                    total_selected_files, total_selected_bytes,
+                    app.shader_locations.iter().filter(|i| i.selected).map(|i| i.path.as_str()));
+                return;
+            }
+
             // Selection buttons
             ui.horizontal_wrapped(|ui| {
                 if ui.button(crate::i18n::t(lang, "Выбрать все", "Select All")).clicked() {
@@ -73,6 +119,11 @@ pub fn render_shader_modal(app: &mut PurgeCraftApp, ctx: &egui::Context) {
                 if ui.button(crate::i18n::t(lang, "Снять выбор", "Deselect All")).clicked() {
                     for loc in &mut app.shader_locations {
                         loc.selected = false;
+                    }
+                }
+                if ui.button(crate::i18n::t(lang, "Только DirectX", "DirectX only")).clicked() {
+                    for loc in &mut app.shader_locations {
+                        loc.selected = loc.is_directx();
                     }
                 }
                 if ui.button(crate::i18n::t(lang, "Пересканировать", "Rescan")).clicked() {
@@ -143,7 +194,7 @@ pub fn render_shader_modal(app: &mut PurgeCraftApp, ctx: &egui::Context) {
                     if ui.button(crate::i18n::t(lang, "Закрыть", "Close")).clicked() {
                         do_close = true;
                     }
-                    let can_clean = total_selected_bytes > 0 && !app.shader_cleaning;
+                    let can_clean = total_selected_files > 0;
                     let clean_btn = egui::Button::new(
                         RichText::new(format!("{} ({})", crate::i18n::t(lang, "Очистить", "Clean"), format_size_lang(total_selected_bytes, lang)))
                             .strong()
@@ -153,7 +204,7 @@ pub fn render_shader_modal(app: &mut PurgeCraftApp, ctx: &egui::Context) {
                     .min_size(Vec2::new(140.0, 28.0));
 
                     if ui.add_enabled(can_clean, clean_btn).clicked() {
-                        do_clean = true;
+                        app.shader_review = true;
                     }
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                         ui.add(egui::Label::new(RichText::new(info_text).strong().size(13.0)).truncate());
@@ -172,26 +223,8 @@ pub fn render_shader_modal(app: &mut PurgeCraftApp, ctx: &egui::Context) {
         app.detached_modals.remove("modal_shader");
     }
 
-    if do_rescan {
-        app.shader_locations = scan_shader_caches();
-        app.shader_clean_msg = None;
-    }
-
-    if do_clean {
-        let (deleted_files, deleted_bytes) = clear_shader_cache_targets(&app.shader_locations);
-        app.shader_clean_msg = Some(format!(
-            "{} {} ({} {}).",
-            crate::i18n::t(lang, "Очистка завершена! Освобождено", "Cleanup finished! Freed"),
-            format_size_lang(deleted_bytes, lang),
-            deleted_files,
-            crate::i18n::t(lang, "файлов удалено", "files deleted")
-        ));
-        app.status_msg = format!(
-            "{} {}.",
-            crate::i18n::t(lang, "Кэш шейдеров очищен. Освобождено", "Shader cache cleaned. Freed"),
-            format_size_lang(deleted_bytes, lang)
-        );
-        app.shader_locations = scan_shader_caches();
+    if do_rescan || do_clean {
+        app.start_shader_job(do_clean);
     }
 }
 
@@ -437,6 +470,25 @@ pub fn render_portable_modal(app: &mut PurgeCraftApp, ctx: &egui::Context) {
         app.dark_mode,
         lang,
         |ui, _active_ctx| {
+            if let Some(target) = &app.portable_review {
+                ui.heading(crate::i18n::t(lang, "Подтвердите удаление", "Confirm deletion"));
+                ui.label(if target.exe_path == target.folder_path {
+                    crate::i18n::t(lang, "Файл будет удалён без корзины.", "This file will be permanently deleted.")
+                } else {
+                    crate::i18n::t(lang, "Вся папка вместе с содержимым будет удалена без корзины.",
+                        "The entire folder and its contents will be permanently deleted.")
+                });
+                ui.strong(&target.folder_path);
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button(crate::i18n::t(lang, "Отмена", "Cancel")).clicked() {
+                        app.portable_review = None;
+                    }
+                    if ui.button(crate::i18n::t(lang, "Удалить без корзины", "Delete permanently")).clicked() {
+                        app_to_delete = app.portable_review.take();
+                    }
+                });
+                return;
+            }
             ui.label(crate::i18n::t(
                 lang,
                 "Обнаруживает автономные программы и утилиты, которые запускаются без установки (на Рабочем столе, в Загрузках или в пользовательских папках).",
@@ -494,7 +546,7 @@ pub fn render_portable_modal(app: &mut PurgeCraftApp, ctx: &egui::Context) {
                                     ui,
                                     |ui| {
                                         if ui.button(crate::i18n::t(lang, "Удалить", "Delete")).clicked() {
-                                            app_to_delete = Some(p_app.clone());
+                                            app.portable_review = Some(p_app.clone());
                                         }
                                         if ui.button(crate::i18n::t(lang, "Папка", "Folder")).clicked() {
                                             app_to_open_folder = Some(p_app.folder_path.clone());
@@ -581,9 +633,10 @@ pub fn render_portable_modal(app: &mut PurgeCraftApp, ctx: &egui::Context) {
         match delete_portable_app(&del_app) {
             Ok(bytes) => {
                 let id = format!("portable_{}", del_app.exe_path.to_lowercase());
+                app.apps.retain(|a| a.id != id);
+                app.batch_selected.remove(&id);
+                app.selected_app_idx = None;
                 app.recently_uninstalled.insert(id);
-                app.recently_uninstalled.insert(del_app.name.to_lowercase());
-                app.apps.retain(|a| !app.recently_uninstalled.contains(&a.id.to_lowercase()) && !app.recently_uninstalled.contains(&a.name.to_lowercase()));
                 app.bump_apps_generation();
                 app.portable_msg = Some(format!(
                     "{} '{}' {} {}.",
@@ -631,8 +684,8 @@ pub fn render_runtime_modal(app: &mut PurgeCraftApp, ctx: &egui::Context) {
         |ui, _active_ctx| {
             ui.label(crate::i18n::t(
                 lang,
-                "Игры и приложения часто устанавливают избыточные и устаревшие сборки Microsoft Visual C++, Java и .NET. Здесь вы можете найти дубликаты и безопасно удалить их.",
-                "Games and apps frequently install duplicate or outdated versions of MS Visual C++, Java, and .NET. You can safely detect and uninstall them here."
+                "Совпадения определяются по названию, версии и архитектуре. Удаление даже совпадающей записи может нарушить работу программ.",
+                "Matches share the same name, version and architecture. Removing even a matching entry can break applications."
             ));
             ui.add_space(6.0);
 
@@ -666,7 +719,7 @@ pub fn render_runtime_modal(app: &mut PurgeCraftApp, ctx: &egui::Context) {
                                 ui.horizontal_wrapped(|ui| {
                                     ui.heading(RichText::new(&group.family_name).size(15.0).strong());
                                     if group.duplicate_count > 0 {
-                                        let dup_label = format!("{}: {}", crate::i18n::t(lang, "Дубликатов", "Duplicates"), group.duplicate_count);
+                                        let dup_label = format!("{}: {}", crate::i18n::t(lang, "Совпадающих записей", "Matching entries"), group.duplicate_count);
                                         ui.label(RichText::new(dup_label).color(Color32::from_rgb(234, 179, 8)).strong());
                                     }
                                     if group.has_deprecated {

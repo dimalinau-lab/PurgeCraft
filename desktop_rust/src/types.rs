@@ -1,5 +1,4 @@
 use std::process::Command;
-use crate::scanner::{self, InstalledApp};
 
 #[derive(PartialEq, Clone, Copy, Debug)]
 pub enum WizardPhase {
@@ -31,6 +30,7 @@ pub enum SettingsTab {
 #[derive(PartialEq, Clone, Copy, Debug)]
 pub enum AppCategory {
     All,
+    New,
     UserApps,
     System,
     StoreApps,
@@ -121,66 +121,17 @@ pub fn open_system_folder(path: &str, use_total_commander: bool) {
     let _ = open::that(target);
 }
 
-pub fn spawn_size_calculator(apps: &[InstalledApp], tx: std::sync::mpsc::Sender<(String, u64)>) {
-    let targets: Vec<(String, String)> = apps.iter()
-        .filter(|a| a.size_bytes == 0 && !a.install_location.is_empty())
-        .map(|a| (a.id.clone(), a.install_location.clone()))
-        .collect();
-
-    if targets.is_empty() {
-        return;
-    }
-
-    std::thread::spawn(move || {
-        if targets.len() <= 2 {
-            for (id, loc) in targets {
-                let p = std::path::Path::new(&loc);
-                let dir = if p.is_file() { p.parent().unwrap_or(p) } else { p };
-                if scanner::is_safe_app_dir(dir) {
-                    let sz = scanner::get_folder_size(dir);
-                    if sz > 0 && tx.send((id, sz)).is_err() {
-                        break;
-                    }
-                }
-            }
-            return;
-        }
-
-        let workers = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(4)
-            .clamp(2, 8)
-            .min(targets.len());
-        let next_idx = std::sync::atomic::AtomicUsize::new(0);
-
-        std::thread::scope(|s| {
-            for _ in 0..workers {
-                let tx_ref = &tx;
-                let targets_ref = &targets;
-                let idx_ref = &next_idx;
-                s.spawn(move || loop {
-                    let idx = idx_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    if idx >= targets_ref.len() {
-                        break;
-                    }
-                    let (ref id, ref loc) = targets_ref[idx];
-                    let p = std::path::Path::new(loc);
-                    let dir = if p.is_file() { p.parent().unwrap_or(p) } else { p };
-                    if scanner::is_safe_app_dir(dir) {
-                        let sz = scanner::get_folder_size_seq(dir);
-                        if sz > 0 && tx_ref.send((id.clone(), sz)).is_err() {
-                            break;
-                        }
-                    }
-                });
-            }
-        });
-    });
-}
+pub use crate::measurement::spawn_size_calculator;
 
 pub fn format_size_lang(bytes: u64, lang: crate::i18n::Language) -> String {
     if bytes == 0 {
         return "—".to_string();
+    }
+    if bytes < 1024 {
+        return format!("{} {}", bytes, crate::i18n::t(lang, "Б", "B"));
+    }
+    if bytes < 1024 * 1024 {
+        return format!("{:.1} {}", bytes as f64 / 1024.0, crate::i18n::t(lang, "КБ", "KB"));
     }
     let mb = bytes as f64 / (1024.0 * 1024.0);
     let (mb_unit, gb_unit) = match lang {
@@ -283,6 +234,14 @@ pub fn html_escape(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn small_sizes_are_visible() {
+        let lang = crate::i18n::Language::Russian;
+        assert_eq!(format_size_lang(32,lang), "32 Б");
+        assert_eq!(format_size_lang(4096,lang), "4.0 КБ");
+        assert_eq!(format_size_lang(0,lang), "—");
+    }
 
     #[test]
     fn test_xml_and_html_escape() {

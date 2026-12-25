@@ -5,15 +5,11 @@ use std::os::windows::process::CommandExt;
 use winreg::enums::*;
 use winreg::RegKey;
 
-use crate::scanner::{delete_dir_contents_safe, CREATE_NO_WINDOW};
+mod extra;
 
-/// Fast bounded directory traversal: delegates top-level calls to the lock-free parallel walker.
-pub fn count_dir_fast(dir: &Path, depth: usize) -> (usize, u64) {
-    if depth == 0 {
-        return crate::scanner::parallel_dir_stats(&[dir], 6);
-    }
-    crate::scanner::get_folder_stats_seq(dir, depth, 6)
-}
+use crate::scanner::CREATE_NO_WINDOW;
+
+use crate::cache::{explorer_file, inspect, valid_dir, Stats};
 
 // ============================================================================
 // 1. System Deep Clean (Windows Update, Dumps, Thumbcache, Temp)
@@ -32,15 +28,28 @@ pub struct SystemCleanItem {
 }
 
 impl SystemCleanItem {
+    pub fn is_web_cache(&self) -> bool {
+        matches!(self.id.as_str(), "edge" | "chrome" | "brave" | "firefox" | "yandex" | "vivaldi" | "discord" | "vscode" | "steam_web" | "epic_web" | "antigravity" | "cursor" | "slack")
+    }
+
     pub fn display_name(&self, lang: crate::i18n::Language) -> &str {
         match self.id.as_str() {
             "win_update" => crate::i18n::t(lang, "Кэш обновлений Windows Update", "Windows Update Download Cache"),
             "crash_dumps" => crate::i18n::t(lang, "Аварийные дампы падений (WER & Minidumps)", "Crash Dumps & Error Reports (WER)"),
             "thumb_cache" => crate::i18n::t(lang, "Кэш миниатюр Проводника (Thumbcache)", "Explorer Thumbnail Cache"),
             "delivery_opt" => crate::i18n::t(lang, "Кэш оптимизации доставки Windows (P2P)", "Delivery Optimization Cache (P2P)"),
-            "user_temp" => crate::i18n::t(lang, "Временные файлы пользователя (%TEMP%)", "User Temporary Files (%TEMP%)"),
+            "user_temp" => crate::i18n::t(lang, "Временные файлы пользователя (%LOCALAPPDATA%\\Temp)", "User Temporary Files (%LOCALAPPDATA%\\Temp)"),
             "win_temp" => crate::i18n::t(lang, "Системные временные файлы (Windows\\Temp)", "System Temporary Files (Windows\\Temp)"),
             "d3d_cache" => crate::i18n::t(lang, "Кэш шейдеров Direct3D (D3DSCache)", "Direct3D Shader Cache (D3DSCache)"),
+            "archives" => crate::i18n::t(lang, "Архивы CBS, DISM и Windows Update", "CBS, DISM and Windows Update archives"),
+            "widgets" => crate::i18n::t(lang, "Виджеты Windows", "Windows Widgets"),
+            "old_reports" => crate::i18n::t(lang, "Старые отчёты браузеров и установщиков", "Old browser and installer reports"),
+            "sih_logs" => crate::i18n::t(lang, "Журналы восстановления Windows Update", "Windows Update repair logs"),
+            "kernel_dumps" => crate::i18n::t(lang, "Дампы ядра Windows", "Windows kernel dumps"),
+            "user_wer" => crate::i18n::t(lang, "Архив отчётов об ошибках пользователя", "User error report archive"),
+            "internet" => crate::i18n::t(lang, "Временные интернет-файлы Windows", "Windows temporary internet files"),
+            "gpu_dx" => crate::i18n::t(lang, "Кэш DirectX драйверов", "DirectX driver caches"),
+            "gpu_other" => crate::i18n::t(lang, "Кэш OpenGL и Vulkan", "OpenGL and Vulkan caches"),
             _ => &self.name,
         }
     }
@@ -49,10 +58,15 @@ impl SystemCleanItem {
         match self.id.as_str() {
             "win_update" => crate::i18n::t(lang, "Система", "System"),
             "crash_dumps" => crate::i18n::t(lang, "Диагностика", "Diagnostics"),
-            "thumb_cache" => crate::i18n::t(lang, "Интерфейс", "Interface"),
+            "thumb_cache" | "widgets" => crate::i18n::t(lang, "Интерфейс", "Interface"),
             "delivery_opt" => crate::i18n::t(lang, "Сеть", "Network"),
             "user_temp" | "win_temp" => crate::i18n::t(lang, "Временные файлы", "Temp Files"),
             "d3d_cache" => crate::i18n::t(lang, "Графика", "Graphics"),
+            "archives" | "kernel_dumps" | "user_wer" | "sih_logs" | "old_reports" => crate::i18n::t(lang, "Диагностика", "Diagnostics"),
+            "internet" => crate::i18n::t(lang, "Сеть", "Network"),
+            "edge" | "chrome" | "brave" | "firefox" | "yandex" | "vivaldi" => crate::i18n::t(lang, "Браузеры", "Browsers"),
+            "discord" | "vscode" | "steam_web" | "epic_web" | "antigravity" | "cursor" | "slack" => crate::i18n::t(lang, "Приложения", "Apps"),
+            "gpu_dx" | "gpu_other" => crate::i18n::t(lang, "Графика", "Graphics"),
             _ => &self.category,
         }
     }
@@ -66,6 +80,16 @@ impl SystemCleanItem {
             "user_temp" => crate::i18n::t(lang, "Временные файлы пользовательских программ, инсталляторов и архиваторов.", "Temporary files created by apps, installers, and unpackers."),
             "win_temp" => crate::i18n::t(lang, "Временные файлы системных служб и фоновых обновлений Windows.", "Temporary files created by system services and background Windows tasks."),
             "d3d_cache" => crate::i18n::t(lang, "Скомпилированный системный кэш шейдеров DirectX графических адаптеров.", "Compiled DirectX shader cache from graphics adapters."),
+            "archives" => crate::i18n::t(lang, "Журналы обновлений и архивы обслуживания старше 14 дней. Могут понадобиться для диагностики.", "Update traces and servicing archives older than 14 days. Keep for troubleshooting."),
+            "widgets" => crate::i18n::t(lang, "Веб-кэш панели виджетов. При открытии содержимое загрузится заново.", "Web cache for Windows Widgets. Content reloads on next use."),
+            "old_reports" => crate::i18n::t(lang, "Дампы Crashpad и журналы Squirrel старше 14 дней. Сохраните при диагностике сбоев.", "Crashpad dumps and Squirrel logs older than 14 days. Keep for troubleshooting."),
+            "sih_logs" => crate::i18n::t(lang, "Только файлы SIH.*.etl старше 14 дней. Могут понадобиться при проблемах с обновлениями.", "Only SIH.*.etl traces older than 14 days. Keep for update troubleshooting."),
+            "kernel_dumps" => crate::i18n::t(lang, "MEMORY.DMP и файлы .dmp в LiveKernelReports старше 14 дней. Сохраните их при расследовании сбоев.", "MEMORY.DMP and LiveKernelReports .dmp files older than 14 days. Keep for crash analysis."),
+            "user_wer" => crate::i18n::t(lang, "Локальные архивы WER. Отчёты в очереди не затрагиваются.", "Local WER archives. Pending user reports are excluded."),
+            "internet" => crate::i18n::t(lang, "Только файлы INetCache\\IE старше суток. Вложения Office исключены.", "Only INetCache\\IE files older than 24 hours. Office attachments are excluded."),
+            "edge" | "chrome" | "brave" | "firefox" | "yandex" | "vivaldi" => crate::i18n::t(lang, "Закройте браузер. Только кэш страниц, кода и графики. Пароли, история и cookie сохранятся.", "Close the browser. Only page, code and graphics caches are included. Passwords, history and cookies are kept."),
+            "discord" | "vscode" | "steam_web" | "epic_web" | "antigravity" | "cursor" | "slack" => crate::i18n::t(lang, "Закройте приложение. При следующем запуске оно заново загрузит данные интерфейса.", "Close the app. It will reload interface resources on its next launch."),
+            "gpu_dx" | "gpu_other" => crate::i18n::t(lang, "Те же файлы, что в «Шейдерах GPU». Закройте игры. После удаления возможны задержки при компиляции.", "Also listed in GPU shaders. Close games. Recompilation may cause stutter."),
             _ => &self.description,
         }
     }
@@ -77,12 +101,12 @@ pub fn scan_system_clean_items() -> Vec<SystemCleanItem> {
     let local_appdata = std::env::var("LOCALAPPDATA").unwrap_or_default();
     let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
     let program_data = std::env::var("ProgramData").unwrap_or_else(|_| r"C:\ProgramData".to_string());
-    let temp_dir = std::env::temp_dir();
+    let temp_dir = PathBuf::from(&local_appdata).join("Temp");
 
     // 1. Windows Update SoftwareDistribution Download cache
     let sw_dist = PathBuf::from(&system_root).join("SoftwareDistribution").join("Download");
-    if sw_dist.exists() && sw_dist.is_dir() {
-        let (count, size) = count_dir_fast(&sw_dist, 0);
+    if valid_dir(&sw_dist) {
+        let (count, size) = inspect(&sw_dist);
         items.push(SystemCleanItem {
             id: "win_update".to_string(),
             name: "Кэш обновлений Windows Update".to_string(),
@@ -91,28 +115,28 @@ pub fn scan_system_clean_items() -> Vec<SystemCleanItem> {
             paths: vec![sw_dist],
             file_count: count,
             size_bytes: size,
-            selected: true,
+            selected: false,
         });
     }
 
     // 2. Windows Crash Dumps & WER
     let mut dump_paths = Vec::new();
     let crash_dumps = PathBuf::from(&local_appdata).join("CrashDumps");
-    if crash_dumps.exists() { dump_paths.push(crash_dumps); }
+    if valid_dir(&crash_dumps) { dump_paths.push(crash_dumps); }
 
     let minidumps = PathBuf::from(&system_root).join("Minidump");
-    if minidumps.exists() { dump_paths.push(minidumps); }
+    if valid_dir(&minidumps) { dump_paths.push(minidumps); }
 
     let wer_archive = PathBuf::from(&program_data).join("Microsoft").join("Windows").join("WER").join("ReportArchive");
-    if wer_archive.exists() { dump_paths.push(wer_archive); }
+    if valid_dir(&wer_archive) { dump_paths.push(wer_archive); }
 
     let wer_queue = PathBuf::from(&program_data).join("Microsoft").join("Windows").join("WER").join("ReportQueue");
-    if wer_queue.exists() { dump_paths.push(wer_queue); }
+    if valid_dir(&wer_queue) { dump_paths.push(wer_queue); }
 
     let mut dump_count = 0;
     let mut dump_size = 0;
     for p in &dump_paths {
-        let (c, s) = count_dir_fast(p, 0);
+        let (c, s) = inspect(p);
         dump_count += c;
         dump_size += s;
     }
@@ -125,20 +149,19 @@ pub fn scan_system_clean_items() -> Vec<SystemCleanItem> {
             paths: dump_paths,
             file_count: dump_count,
             size_bytes: dump_size,
-            selected: true,
+            selected: false,
         });
     }
 
     // 3. Thumbnail & Icon Explorer Cache
     let explorer_cache = PathBuf::from(&local_appdata).join("Microsoft").join("Windows").join("Explorer");
-    if explorer_cache.exists() && explorer_cache.is_dir() {
+    if valid_dir(&explorer_cache) {
         let mut thumb_count = 0;
         let mut thumb_size = 0;
         let mut thumb_paths = Vec::new();
         if let Ok(entries) = std::fs::read_dir(&explorer_cache) {
             for entry in entries.flatten() {
-                let name = entry.file_name().to_string_lossy().to_lowercase();
-                if name.starts_with("thumbcache_") || name.starts_with("iconcache_") {
+                if explorer_file(&entry.path()) {
                     let sz = entry.metadata().map(|m| m.len()).unwrap_or(0);
                     thumb_count += 1;
                     thumb_size += sz;
@@ -170,8 +193,8 @@ pub fn scan_system_clean_items() -> Vec<SystemCleanItem> {
         .join("Windows")
         .join("DeliveryOptimization")
         .join("Cache");
-    if delivery_cache.exists() && delivery_cache.is_dir() {
-        let (c, s) = count_dir_fast(&delivery_cache, 0);
+    if valid_dir(&delivery_cache) {
+        let (c, s) = inspect(&delivery_cache);
         if c > 0 || s > 0 {
             items.push(SystemCleanItem {
                 id: "delivery_opt".to_string(),
@@ -181,17 +204,18 @@ pub fn scan_system_clean_items() -> Vec<SystemCleanItem> {
                 paths: vec![delivery_cache],
                 file_count: c,
                 size_bytes: s,
-                selected: true,
+                selected: false,
             });
         }
     }
 
     // 5. User Temp Directory
-    if temp_dir.exists() && temp_dir.is_dir() {
-        let (c, s) = count_dir_fast(&temp_dir, 0);
+    if valid_dir(&temp_dir) {
+        let stats = crate::cache::temp_files(&temp_dir, false);
+        let (c, s) = (stats.files, stats.bytes);
         items.push(SystemCleanItem {
             id: "user_temp".to_string(),
-            name: "Временные файлы пользователя (%TEMP%)".to_string(),
+            name: "Временные файлы пользователя (%LOCALAPPDATA%\\Temp)".to_string(),
             category: "Временные файлы".to_string(),
             description: "Временные файлы пользовательских программ, инсталляторов и архиваторов.".to_string(),
             paths: vec![temp_dir],
@@ -203,8 +227,9 @@ pub fn scan_system_clean_items() -> Vec<SystemCleanItem> {
 
     // 6. Windows Temp Directory
     let win_temp = PathBuf::from(&system_root).join("Temp");
-    if win_temp.exists() && win_temp.is_dir() {
-        let (c, s) = count_dir_fast(&win_temp, 0);
+    if valid_dir(&win_temp) {
+        let stats = crate::cache::temp_files(&win_temp, false);
+        let (c, s) = (stats.files, stats.bytes);
         items.push(SystemCleanItem {
             id: "win_temp".to_string(),
             name: "Системные временные файлы (Windows\\Temp)".to_string(),
@@ -219,8 +244,8 @@ pub fn scan_system_clean_items() -> Vec<SystemCleanItem> {
 
     // 7. DirectX D3D Shader Cache
     let d3d_cache = PathBuf::from(&local_appdata).join("D3DSCache");
-    if d3d_cache.exists() && d3d_cache.is_dir() {
-        let (c, s) = count_dir_fast(&d3d_cache, 0);
+    if valid_dir(&d3d_cache) {
+        let (c, s) = inspect(&d3d_cache);
         if c > 0 || s > 0 {
             items.push(SystemCleanItem {
                 id: "d3d_cache".to_string(),
@@ -235,37 +260,48 @@ pub fn scan_system_clean_items() -> Vec<SystemCleanItem> {
         }
     }
 
+    let roaming = std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_default();
+    extra::append(&mut items, Path::new(&local_appdata), &roaming, Path::new(&system_root));
+    items.retain(|item| item.file_count > 0);
+    items.sort_by_key(|item| std::cmp::Reverse(item.size_bytes));
     items
 }
 
-pub fn clean_system_clean_items(items: &[SystemCleanItem]) -> (usize, u64) {
-    let mut deleted_files = 0;
-    let mut deleted_bytes = 0;
-
-    for item in items {
-        if !item.selected {
-            continue;
-        }
+pub fn clean_system_clean_items(items: &[SystemCleanItem]) -> Stats {
+    let mut total = Stats::default();
+    for item in items.iter().filter(|item| item.selected && item.file_count > 0) {
         for path in &item.paths {
-            if path.is_file() {
-                let sz = path.metadata().map(|m| m.len()).unwrap_or(0);
-                if std::fs::remove_file(path).is_ok() {
-                    deleted_files += 1;
-                    deleted_bytes += sz;
+            if matches!(item.id.as_str(), "archives" | "kernel_dumps" | "sih_logs" | "old_reports") {
+                total.add(extra::remove_diagnostic(&item.id, path));
+                continue;
+            }
+            if item.id == "thumb_cache" {
+                if path.parent().is_some_and(valid_dir) && explorer_file(path) {
+                    if let Ok(meta) = path.metadata() {
+                        if std::fs::remove_file(path).is_ok() {
+                            total.files += 1;
+                            total.bytes += meta.len();
+                            continue;
+                        }
+                    }
                 }
-            } else if path.is_dir() {
-                delete_dir_contents_safe(path, &mut deleted_files, &mut deleted_bytes);
+                total.skipped += 1;
+                continue;
+            }
+            if matches!(item.id.as_str(), "user_temp" | "win_temp" | "internet") {
+                total.add(crate::cache::temp_files(path, true));
+            } else {
+                total.add(crate::cache::clean(path));
             }
         }
     }
-
-    (deleted_files, deleted_bytes)
+    total
 }
 
 #[derive(Debug)]
 pub enum SystemCleanTaskMsg {
     ScanFinished(Vec<SystemCleanItem>),
-    CleanFinished { files: usize, bytes: u64, refreshed_items: Vec<SystemCleanItem> },
+    CleanFinished { stats: Stats, refreshed_items: Vec<SystemCleanItem> },
 }
 
 pub fn spawn_system_clean_scan(tx: std::sync::mpsc::Sender<SystemCleanTaskMsg>) {
@@ -277,11 +313,13 @@ pub fn spawn_system_clean_scan(tx: std::sync::mpsc::Sender<SystemCleanTaskMsg>) 
 
 pub fn spawn_system_clean_delete(items: Vec<SystemCleanItem>, tx: std::sync::mpsc::Sender<SystemCleanTaskMsg>) {
     std::thread::spawn(move || {
-        let (files, bytes) = clean_system_clean_items(&items);
-        let refreshed = scan_system_clean_items();
+        let stats = clean_system_clean_items(&items);
+        let mut refreshed = scan_system_clean_items();
+        for item in &mut refreshed {
+            item.selected = items.iter().any(|old| old.selected && old.id == item.id);
+        }
         let _ = tx.send(SystemCleanTaskMsg::CleanFinished {
-            files,
-            bytes,
+            stats,
             refreshed_items: refreshed,
         });
     });
@@ -349,9 +387,9 @@ pub fn scan_dev_clean_items() -> Vec<DevCleanItem> {
     // 1. Node.js npm cache
     let mut npm_paths = Vec::new();
     let npm_local = PathBuf::from(&local_appdata).join("npm-cache");
-    if npm_local.exists() { npm_paths.push(npm_local); }
+    if valid_dir(&npm_local) { npm_paths.push(npm_local); }
     let npm_roaming = PathBuf::from(&appdata).join("npm-cache");
-    if npm_roaming.exists() { npm_paths.push(npm_roaming); }
+    if valid_dir(&npm_roaming) { npm_paths.push(npm_roaming); }
 
     if !npm_paths.is_empty() {
         let (c, s) = sum_paths_fast(&npm_paths);
@@ -369,8 +407,8 @@ pub fn scan_dev_clean_items() -> Vec<DevCleanItem> {
 
     // 2. Yarn Cache
     let yarn_cache = PathBuf::from(&local_appdata).join("Yarn").join("Cache");
-    if yarn_cache.exists() {
-        let (c, s) = count_dir_fast(&yarn_cache, 0);
+    if valid_dir(&yarn_cache) {
+        let (c, s) = inspect(&yarn_cache);
         items.push(DevCleanItem {
             id: "yarn_cache".to_string(),
             name: "Yarn Cache".to_string(),
@@ -385,8 +423,8 @@ pub fn scan_dev_clean_items() -> Vec<DevCleanItem> {
 
     // 3. pnpm Store
     let pnpm_store = PathBuf::from(&local_appdata).join("pnpm").join("store");
-    if pnpm_store.exists() {
-        let (c, s) = count_dir_fast(&pnpm_store, 0);
+    if valid_dir(&pnpm_store) {
+        let (c, s) = inspect(&pnpm_store);
         items.push(DevCleanItem {
             id: "pnpm_store".to_string(),
             name: "pnpm Content-Addressable Store".to_string(),
@@ -401,8 +439,8 @@ pub fn scan_dev_clean_items() -> Vec<DevCleanItem> {
 
     // 4. Python pip cache
     let pip_cache = PathBuf::from(&local_appdata).join("pip").join("cache");
-    if pip_cache.exists() {
-        let (c, s) = count_dir_fast(&pip_cache, 0);
+    if valid_dir(&pip_cache) {
+        let (c, s) = inspect(&pip_cache);
         items.push(DevCleanItem {
             id: "pip_cache".to_string(),
             name: "Python (pip cache)".to_string(),
@@ -417,8 +455,8 @@ pub fn scan_dev_clean_items() -> Vec<DevCleanItem> {
 
     // 5. Rust Cargo package archives
     let cargo_crate_cache = PathBuf::from(&user_profile).join(".cargo").join("registry").join("cache");
-    if cargo_crate_cache.exists() {
-        let (c, s) = count_dir_fast(&cargo_crate_cache, 0);
+    if valid_dir(&cargo_crate_cache) {
+        let (c, s) = inspect(&cargo_crate_cache);
         items.push(DevCleanItem {
             id: "cargo_crate_cache".to_string(),
             name: "Rust (Cargo .crate архивы)".to_string(),
@@ -433,8 +471,8 @@ pub fn scan_dev_clean_items() -> Vec<DevCleanItem> {
 
     // 6. Rust Cargo git checkouts
     let cargo_git = PathBuf::from(&user_profile).join(".cargo").join("git").join("checkouts");
-    if cargo_git.exists() {
-        let (c, s) = count_dir_fast(&cargo_git, 0);
+    if valid_dir(&cargo_git) {
+        let (c, s) = inspect(&cargo_git);
         items.push(DevCleanItem {
             id: "cargo_git_cache".to_string(),
             name: "Rust (Cargo Git checkouts)".to_string(),
@@ -449,8 +487,8 @@ pub fn scan_dev_clean_items() -> Vec<DevCleanItem> {
 
     // 7. Go Build Cache
     let go_build = PathBuf::from(&local_appdata).join("go-build");
-    if go_build.exists() {
-        let (c, s) = count_dir_fast(&go_build, 0);
+    if valid_dir(&go_build) {
+        let (c, s) = inspect(&go_build);
         items.push(DevCleanItem {
             id: "go_build".to_string(),
             name: "Go (go-build cache)".to_string(),
@@ -465,8 +503,8 @@ pub fn scan_dev_clean_items() -> Vec<DevCleanItem> {
 
     // 8. NuGet package cache
     let nuget_cache = PathBuf::from(&user_profile).join(".nuget").join("packages");
-    if nuget_cache.exists() {
-        let (c, s) = count_dir_fast(&nuget_cache, 0);
+    if valid_dir(&nuget_cache) {
+        let (c, s) = inspect(&nuget_cache);
         items.push(DevCleanItem {
             id: "nuget_packages".to_string(),
             name: ".NET (NuGet Packages)".to_string(),
@@ -481,8 +519,8 @@ pub fn scan_dev_clean_items() -> Vec<DevCleanItem> {
 
     // 9. Gradle Caches
     let gradle_cache = PathBuf::from(&user_profile).join(".gradle").join("caches");
-    if gradle_cache.exists() {
-        let (c, s) = count_dir_fast(&gradle_cache, 0);
+    if valid_dir(&gradle_cache) {
+        let (c, s) = inspect(&gradle_cache);
         items.push(DevCleanItem {
             id: "gradle_cache".to_string(),
             name: "Java / Android (Gradle caches)".to_string(),
@@ -497,8 +535,8 @@ pub fn scan_dev_clean_items() -> Vec<DevCleanItem> {
 
     // 10. Maven repository
     let m2_repo = PathBuf::from(&user_profile).join(".m2").join("repository");
-    if m2_repo.exists() {
-        let (c, s) = count_dir_fast(&m2_repo, 0);
+    if valid_dir(&m2_repo) {
+        let (c, s) = inspect(&m2_repo);
         items.push(DevCleanItem {
             id: "m2_repo".to_string(),
             name: "Java (Maven .m2 repository)".to_string(),
@@ -513,12 +551,12 @@ pub fn scan_dev_clean_items() -> Vec<DevCleanItem> {
 
     // 11. JetBrains IDE caches
     let jb_root = PathBuf::from(&local_appdata).join("JetBrains");
-    if jb_root.exists() && jb_root.is_dir() {
+    if valid_dir(&jb_root) {
         let mut jb_caches = Vec::new();
         if let Ok(entries) = std::fs::read_dir(&jb_root) {
             for entry in entries.flatten() {
                 let cache_dir = entry.path().join("caches");
-                if cache_dir.exists() && cache_dir.is_dir() {
+                if valid_dir(&cache_dir) {
                     jb_caches.push(cache_dir);
                 }
             }
@@ -542,38 +580,23 @@ pub fn scan_dev_clean_items() -> Vec<DevCleanItem> {
 }
 
 fn sum_paths_fast(paths: &[PathBuf]) -> (usize, u64) {
-    let refs: Vec<&Path> = paths.iter().map(|p| p.as_path()).collect();
-    crate::scanner::parallel_dir_stats(&refs, 6)
+    paths.iter().map(|p| inspect(p)).fold((0, 0), |(n, b), (c, s)| (n + c, b + s))
 }
 
-pub fn clean_dev_clean_items(items: &[DevCleanItem]) -> (usize, u64) {
-    let mut deleted_files = 0;
-    let mut deleted_bytes = 0;
-
-    for item in items {
-        if !item.selected {
-            continue;
-        }
+pub fn clean_dev_clean_items(items: &[DevCleanItem]) -> Stats {
+    let mut total = Stats::default();
+    for item in items.iter().filter(|item| item.selected && item.file_count > 0) {
         for path in &item.paths {
-            if path.is_file() {
-                let sz = path.metadata().map(|m| m.len()).unwrap_or(0);
-                if std::fs::remove_file(path).is_ok() {
-                    deleted_files += 1;
-                    deleted_bytes += sz;
-                }
-            } else if path.is_dir() {
-                delete_dir_contents_safe(path, &mut deleted_files, &mut deleted_bytes);
-            }
+            total.add(crate::cache::clean(path));
         }
     }
-
-    (deleted_files, deleted_bytes)
+    total
 }
 
 #[derive(Debug)]
 pub enum DevCleanTaskMsg {
     ScanFinished(Vec<DevCleanItem>),
-    CleanFinished { files: usize, bytes: u64, refreshed_items: Vec<DevCleanItem> },
+    CleanFinished { stats: Stats, refreshed_items: Vec<DevCleanItem> },
 }
 
 pub fn spawn_dev_clean_scan(tx: std::sync::mpsc::Sender<DevCleanTaskMsg>) {
@@ -585,11 +608,13 @@ pub fn spawn_dev_clean_scan(tx: std::sync::mpsc::Sender<DevCleanTaskMsg>) {
 
 pub fn spawn_dev_clean_delete(items: Vec<DevCleanItem>, tx: std::sync::mpsc::Sender<DevCleanTaskMsg>) {
     std::thread::spawn(move || {
-        let (files, bytes) = clean_dev_clean_items(&items);
-        let refreshed = scan_dev_clean_items();
+        let stats = clean_dev_clean_items(&items);
+        let mut refreshed = scan_dev_clean_items();
+        for item in &mut refreshed {
+            item.selected = items.iter().any(|old| old.selected && old.id == item.id);
+        }
         let _ = tx.send(DevCleanTaskMsg::CleanFinished {
-            files,
-            bytes,
+            stats,
             refreshed_items: refreshed,
         });
     });
@@ -1277,7 +1302,11 @@ mod tests {
     #[test]
     fn test_scan_system_clean_items_runs_without_panic() {
         let items = scan_system_clean_items();
-        assert!(!items.is_empty());
+        assert!(items.iter().all(|i| i.file_count > 0));
+        assert!(items.windows(2).all(|pair| pair[0].size_bytes >= pair[1].size_bytes));
+        for item in items {
+            println!("{} {} {}", item.id, item.file_count, item.size_bytes);
+        }
     }
 
     #[test]

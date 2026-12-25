@@ -5,6 +5,32 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.3.0] - 2026-12-25
+
+### Что нового
+- Поиск программ по нескольким словам, версии, издателю, пути и ID. Если ничего не найдено, PurgeCraft проверяет вторую раскладку RU/EN.
+- Основной список учитывает библиотеки Steam и Epic Games, дополнительные записи реестра и перенесённые папки рабочего стола и загрузок. Размеры уточняются в фоне. Наведите указатель на размер, чтобы увидеть его источник.
+- Фильтр «Новое» и обзор с датой обнаружения, источником и версией. Отметки сохраняются между запусками. При переносе программы сохраните файл `known_apps.v2.json` рядом с EXE.
+- В очистке Windows появились дополнительные кэши браузеров и приложений, виджеты Windows, старые журналы и дампы. Можно проверить пути и выбрать только браузеры и приложения.
+- В очистке шейдеров появился режим «Только DirectX». Закройте игры перед очисткой. При следующем запуске возможны задержки из-за повторной компиляции.
+- Перед безвозвратным удалением проверьте список на экране подтверждения. Новые категории выключены по умолчанию. В Temp учитываются только файлы старше суток.
+
+### Added
+- Search across program names, publishers, versions, paths and IDs with an English/Russian keyboard layout fallback.
+- Review newly detected programs, sort by detection date and mark entries as seen individually or together. Keep `known_apps.v2.json` beside the executable when moving the app.
+- Review cleanup paths, select browser and app caches separately, or choose DirectX only in the GPU cleaner. Additional Windows diagnostics and cache groups are opt-in.
+
+### Changed
+- The main catalog includes Steam and Epic manifests, additional per-user registry entries and redirected Desktop and Downloads folders. Background measurements update the list and Treemap. Hover over a size for its source.
+- System, developer and shader cleaners ask before permanent deletion, preserve selections on rescan and report skipped entries. Temp files must be older than 24 hours. Close games before clearing shaders, as recompilation can cause temporary stutter.
+
+### Fixed
+- Prevented false new-program alerts during initial scans and accidental dismissal of other unread entries.
+- Fixed clipped Treemap actions, stale selections after filtering and false matches between different runtime builds.
+- Added portable deletion confirmation and aligned cache preview and deletion rules for NTFS reparse points and nested folders.
+
+---
+
 ## [1.2.0] - 2026-12-06
 
 ### Added

@@ -1,14 +1,33 @@
 use eframe::egui::{self, Color32, RichText, Vec2, Stroke};
 use egui_extras::{TableBuilder, Column};
 use crate::app::PurgeCraftApp;
-use crate::scanner::{InstalledApp, save_known_apps};
+use crate::scanner::InstalledApp;
 use crate::types::{SortColumn, SortOrder, format_size_lang, truncate_chars, jump_to_regedit, open_system_folder, UninstallerViewMode};
 use crate::ui::render_sort_header;
+
+fn size_hint(app: &PurgeCraftApp, item: &InstalledApp) -> &'static str {
+    let lang = app.lang();
+    use crate::i18n::t;
+    if app.measured_ids.contains(&item.id) || item.source_badge == "[Portable]" {
+        t(lang, "Размер файлов по пути установки. Занятое место на диске может отличаться.",
+            "File sizes at the installation path. Allocated disk space may differ.")
+    } else if item.size_bytes > 0 {
+        t(lang, "Оценка из реестра или манифеста игры.", "Estimate from the registry or game manifest.")
+    } else if app.is_refreshing || app.size_rx.is_some() {
+        t(lang, "Идёт проверка размеров…", "Checking sizes…")
+    } else {
+        t(lang, "Нет оценки или отдельной доступной папки.", "No estimate or accessible dedicated folder.")
+    }
+}
 
 pub fn render_uninstaller_tab(app: &mut PurgeCraftApp, ui: &mut egui::Ui) {
     let lang = app.lang();
     let filtered_indices = app.ensure_filtered_indices();
+    let new_view = app.category == crate::types::AppCategory::New;
 
+    if app.selected_app_idx.is_some_and(|idx| !filtered_indices.contains(&idx)) {
+        app.selected_app_idx = None;
+    }
     let selected_app = app.selected_app_idx.and_then(|idx| app.apps.get(idx).cloned());
 
     // Dynamic True Dark vs Clean Light palette (ZERO BLUE IN DARK)
@@ -157,6 +176,16 @@ pub fn render_uninstaller_tab(app: &mut PurgeCraftApp, ui: &mut egui::Ui) {
                 });
                 ui.add_space(8.0);
 
+                if a_item.is_new {
+                    if let Some(date) = app.history.detected(a_item) {
+                        ui.small(format!("{} {}", crate::i18n::t(lang, "Обнаружено:", "Detected:"), date));
+                    }
+                    if ui.small_button(crate::i18n::t(lang, "Отметить просмотренной", "Mark as seen")).clicked() {
+                        app.mark_seen(Some(&crate::recent::key(a_item)));
+                    }
+                    ui.add_space(6.0);
+                }
+
                 let loc = if !a_item.install_location.is_empty() {
                     a_item.install_location.clone()
                 } else if !a_item.display_icon.is_empty() {
@@ -189,7 +218,7 @@ pub fn render_uninstaller_tab(app: &mut PurgeCraftApp, ui: &mut egui::Ui) {
                     ui.end_row();
 
                     ui.label(RichText::new(crate::i18n::t(lang, "Размер:", "Size:")).color(meta_label_color));
-                    ui.label(RichText::new(format_size_lang(a_item.size_bytes, lang)).strong());
+                    ui.label(RichText::new(format_size_lang(a_item.size_bytes, lang)).strong()).on_hover_text(size_hint(app, a_item));
                     ui.end_row();
 
                     ui.label(RichText::new(crate::i18n::t(lang, "Установка:", "Installed:")).color(meta_label_color));
@@ -244,7 +273,7 @@ pub fn render_uninstaller_tab(app: &mut PurgeCraftApp, ui: &mut egui::Ui) {
                     (Color32::from_rgb(37, 99, 235), Stroke::NONE)
                 };
                 let uninst_title = if a_item.source_badge == "[Portable]" {
-                    crate::i18n::t(lang, "Удалить папку программы", "Delete program folder")
+                    crate::i18n::t(lang, "Удалить portable-программу", "Remove portable app")
                 } else {
                     crate::i18n::btn_uninstall(lang)
                 };
@@ -324,6 +353,7 @@ pub fn render_uninstaller_tab(app: &mut PurgeCraftApp, ui: &mut egui::Ui) {
             let mut app_to_remove_entry = None;
             let mut app_to_dismiss_single: Option<String> = None;
             let mut app_to_dismiss_all = false;
+            let any_new = app.apps.iter().any(|a| a.is_new);
             let mut app_to_view_xml: Option<crate::scanner::TracedApp> = None;
             let mut icons_to_request: Vec<(String, String)> = Vec::new();
 
@@ -333,6 +363,23 @@ pub fn render_uninstaller_tab(app: &mut PurgeCraftApp, ui: &mut egui::Ui) {
             }
 
             if filtered_indices.is_empty() {
+                if app.category == crate::types::AppCategory::New && !any_new {
+                    ui.add_space(36.0);
+                    ui.vertical_centered(|ui| {
+                        ui.heading(if app.is_refreshing {
+                            crate::i18n::t(lang, "Проверка программ…", "Checking programs…")
+                        } else if app.history_error.is_some() {
+                            crate::i18n::t(lang, "История недоступна", "History unavailable")
+                        } else {
+                            crate::i18n::t(lang, "Новых программ нет", "No new programs")
+                        });
+                        ui.label(crate::i18n::t(lang, "Здесь появятся программы, обнаруженные после первой проверки.", "Programs first detected after the initial scan appear here."));
+                        if ui.button(crate::i18n::t(lang, "Все программы", "All programs")).clicked() {
+                            app.category = crate::types::AppCategory::All;
+                        }
+                    });
+                    return;
+                }
                 ui.add_space(32.0);
                 ui.vertical_centered(|ui| {
                     ui.label(RichText::new(crate::i18n::not_found_title(lang)).size(16.0).color(Color32::from_rgb(100, 116, 139)));
@@ -407,7 +454,11 @@ pub fn render_uninstaller_tab(app: &mut PurgeCraftApp, ui: &mut egui::Ui) {
 
                         // Column 3: Date Sort Button
                         header.col(|ui| {
-                            let date_hdr = crate::i18n::t(lang, "Установлено", "Installed");
+                            let date_hdr = if new_view {
+                                crate::i18n::t(lang, "Найдено", "Detected")
+                            } else {
+                                crate::i18n::t(lang, "Установлено", "Installed")
+                            };
                             if render_sort_header(ui, date_hdr, app.sort_column == SortColumn::Date, app.sort_order, app.dark_mode).clicked() {
                                 if app.sort_column == SortColumn::Date {
                                     app.sort_order = match app.sort_order {
@@ -522,11 +573,11 @@ pub fn render_uninstaller_tab(app: &mut PurgeCraftApp, ui: &mut egui::Ui) {
                                 if target_app.is_new {
                                     ui.separator();
                                     if ui.button(crate::i18n::t(lang, "Снять отметку «Новое» с этой программы", "Dismiss \"New\" mark for this program")).clicked() {
-                                        *dismiss_single = Some(target_app.id.clone());
+                                        *dismiss_single = Some(crate::recent::key(target_app));
                                         ui.close_menu();
                                     }
                                 }
-                                if app.new_apps_count > 0
+                                if any_new
                                     && ui.button(crate::i18n::t(lang, "Сбросить все отметки «Новое»", "Dismiss all \"New\" marks")).clicked()
                                 {
                                     *dismiss_all = true;
@@ -567,7 +618,9 @@ pub fn render_uninstaller_tab(app: &mut PurgeCraftApp, ui: &mut egui::Ui) {
 
                                     if app.settings.highlight_recent && item_app.is_new {
                                         let new_tag = crate::i18n::t(lang, "Новое", "New");
-                                        let new_tip = crate::i18n::t(lang, "Недавно установленная программа", "Recently installed application");
+                                        let new_tip = format!("{} {}",
+                                            crate::i18n::t(lang, "Впервые обнаружено:", "First detected:"),
+                                            app.history.detected(item_app).unwrap_or("—"));
                                         ui.colored_label(Color32::from_rgb(234, 179, 8), new_tag)
                                             .on_hover_text(new_tip);
                                     }
@@ -622,15 +675,21 @@ pub fn render_uninstaller_tab(app: &mut PurgeCraftApp, ui: &mut egui::Ui) {
                             // Column 2: Size - CLICKABLE ANYWHERE + CONTEXT MENU
                             let (_, resp2) = row.col(|ui| {
                                 let sz_color = if is_selected { Color32::WHITE } else if app.dark_mode { Color32::from_rgb(212, 212, 216) } else { Color32::from_rgb(51, 65, 85) };
-                                ui.label(RichText::new(format_size_lang(item_app.size_bytes, lang)).color(sz_color));
+                                ui.label(RichText::new(format_size_lang(item_app.size_bytes, lang)).color(sz_color)).on_hover_text(size_hint(app, item_app));
                             });
                             handle_cell(resp2);
 
                             // Column 3: Date - CLICKABLE ANYWHERE + CONTEXT MENU
                             let (_, resp3) = row.col(|ui| {
                                 let dt_color = if is_selected { Color32::WHITE } else if app.dark_mode { Color32::from_rgb(161, 161, 170) } else { Color32::from_rgb(100, 116, 139) };
-                                let date_str = if item_app.install_date.is_empty() { "—" } else { &item_app.install_date };
-                                ui.label(RichText::new(date_str).color(dt_color));
+                                if new_view {
+                                    let date = app.history.detected(item_app).unwrap_or("—");
+                                    let day = date.split_whitespace().next().unwrap_or(date);
+                                    ui.label(RichText::new(day).color(dt_color)).on_hover_text(date);
+                                } else {
+                                    let date_str = if item_app.install_date.is_empty() { "—" } else { &item_app.install_date };
+                                    ui.label(RichText::new(date_str).color(dt_color));
+                                }
                             });
                             handle_cell(resp3);
 
@@ -668,23 +727,10 @@ pub fn render_uninstaller_tab(app: &mut PurgeCraftApp, ui: &mut egui::Ui) {
             for (id, raw_icon) in icons_to_request {
                 app.request_app_icon(&id, &raw_icon);
             }
-            if let Some(id_to_clear) = app_to_dismiss_single {
-                if let Some(a_mut) = app.apps.iter_mut().find(|a| a.id == id_to_clear) {
-                    a_mut.is_new = false;
-                }
-                app.bump_apps_generation();
-                save_known_apps(&app.apps);
-                app.new_apps_count = app.apps.iter().filter(|a| a.is_new).count();
-                app.status_msg = crate::i18n::t(lang, "Отметка «Новое» снята.", "Mark \"New\" cleared.").to_string();
-            }
-            if app_to_dismiss_all {
-                for a in &mut app.apps {
-                    a.is_new = false;
-                }
-                app.bump_apps_generation();
-                save_known_apps(&app.apps);
-                app.new_apps_count = 0;
-                app.status_msg = crate::i18n::t(lang, "Все отметки «Новое» сброшены.", "All \"New\" marks cleared.").to_string();
+            if let Some(id) = app_to_dismiss_single {
+                app.mark_seen(Some(&id));
+            } else if app_to_dismiss_all {
+                app.mark_seen(None);
             }
 
             if let Some(sel) = app_to_select {

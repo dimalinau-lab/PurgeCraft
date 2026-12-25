@@ -191,7 +191,9 @@ fn get_string_value(key: &RegKey, name: &str) -> String {
 }
 
 fn get_u64_value(key: &RegKey, name: &str) -> u64 {
-    key.get_value::<u32, _>(name).map(|v| v as u64).unwrap_or(0)
+    key.get_value::<u32, _>(name).map(u64::from)
+        .or_else(|_| key.get_value::<u64, _>(name))
+        .unwrap_or_else(|_| get_string_value(key, name).trim().parse().unwrap_or(0))
 }
 
 pub fn clean_uwp_package_name(raw_name: &str) -> String {
@@ -410,18 +412,8 @@ pub fn find_steam_game_details(steam_id: &str) -> Option<SteamGameDetails> {
                     }
                 }
 
-                let common_dir = if !installdir.is_empty() {
-                    steamapps.join("common").join(&installdir)
-                } else {
-                    steamapps.join("common")
-                };
-
-                let final_location = if common_dir.exists() {
-                    common_dir.to_string_lossy().to_string()
-                } else {
-                    steamapps.to_string_lossy().to_string()
-                };
-
+                let Some(common_dir) = steam_game_dir(&steamapps, &installdir) else { continue };
+                let final_location = common_dir.to_string_lossy().to_string();
                 let final_size = if size_on_disk > 0 {
                     size_on_disk
                 } else if common_dir.exists() {
@@ -473,16 +465,8 @@ fn build_steam_manifest_map() -> std::collections::HashMap<String, SteamGameDeta
                         }
                     }
                 }
-                let common_dir = if !installdir.is_empty() {
-                    steamapps.join("common").join(&installdir)
-                } else {
-                    steamapps.join("common")
-                };
-                let final_location = if common_dir.exists() {
-                    common_dir.to_string_lossy().to_string()
-                } else {
-                    steamapps.to_string_lossy().to_string()
-                };
+                let Some(common_dir) = steam_game_dir(&steamapps, &installdir) else { continue };
+                let final_location = common_dir.to_string_lossy().to_string();
                 map.insert(
                     id_part.trim().to_string(),
                     SteamGameDetails {
@@ -529,12 +513,12 @@ fn scan_win32_hive(
         let version = get_string_value(&app_key, "DisplayVersion");
         let publisher = get_string_value(&app_key, "Publisher");
         let install_date = get_string_value(&app_key, "InstallDate");
-        let location = get_string_value(&app_key, "InstallLocation");
+        let location = expand_env_vars(get_string_value(&app_key, "InstallLocation").trim().trim_matches('"'));
         let uninstall_str = get_string_value(&app_key, "UninstallString");
         let size_kb = get_u64_value(&app_key, "EstimatedSize");
         let sys_comp = get_u64_value(&app_key, "SystemComponent") == 1;
 
-        let display_icon = get_string_value(&app_key, "DisplayIcon");
+        let display_icon = expand_env_vars(&get_string_value(&app_key, "DisplayIcon"));
         let mut clean_icon = if !display_icon.is_empty() {
             display_icon.trim().to_string()
         } else if !location.is_empty() {
@@ -571,7 +555,7 @@ fn scan_win32_hive(
         let steam_id = if let Some(stripped) = subkey_name.strip_prefix("Steam App ") {
             Some(stripped.trim().to_string())
         } else if let Some(pos) = uninstall_str.find("steam://uninstall/") {
-            let id_part = &uninstall_str[pos + 18..];
+            let id_part = &uninstall_str[pos + "steam://uninstall/".len()..];
             let clean_id: String = id_part.chars().take_while(|c| c.is_ascii_digit()).collect();
             if !clean_id.is_empty() { Some(clean_id) } else { None }
         } else {
@@ -587,7 +571,8 @@ fn scan_win32_hive(
                 loc
             }
         } else if !clean_icon.is_empty() {
-            let f = clean_icon.split(',').next().unwrap_or(&clean_icon).trim().trim_matches('"');
+            let f = clean_icon.rsplit_once(',').filter(|(_, idx)| idx.trim().parse::<i32>().is_ok())
+                .map_or(clean_icon.as_str(), |(path, _)| path).trim().trim_matches('"');
             let parent = Path::new(f).parent().map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
             let parent_low = parent.to_lowercase();
             if parent_low.ends_with(r"\steam\games")
@@ -621,7 +606,7 @@ fn scan_win32_hive(
             String::new()
         };
 
-        let mut size_bytes = size_kb * 1024;
+        let mut size_bytes = size_kb.checked_mul(1024).filter(|n| *n < (1 << 50)).unwrap_or(0);
         if let Some(ref sid) = steam_id {
             if let Some(details) = steam_map.get(sid.as_str()) {
                 if resolved_location.is_empty()
@@ -672,7 +657,7 @@ fn scan_win32_hive(
 
 pub fn scan_win32_apps() -> Vec<InstalledApp> {
     let steam_map = build_steam_manifest_map();
-    let (apps_64, apps_32, apps_cu) = std::thread::scope(|s| {
+    let (apps_64, apps_32, apps_cu, apps_cu32) = std::thread::scope(|s| {
         let h64 = s.spawn(|| {
             scan_win32_hive(
                 HKEY_LOCAL_MACHINE,
@@ -700,31 +685,62 @@ pub fn scan_win32_apps() -> Vec<InstalledApp> {
                 &steam_map,
             )
         });
+        let hcu32 = s.spawn(|| scan_win32_hive(
+            HKEY_CURRENT_USER,
+            r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall",
+            0, false, &steam_map,
+        ));
         (
             h64.join().unwrap_or_default(),
             h32.join().unwrap_or_default(),
             hcu.join().unwrap_or_default(),
+            hcu32.join().unwrap_or_default(),
         )
     });
 
-    let mut apps = Vec::with_capacity(apps_64.len() + apps_32.len() + apps_cu.len());
-    let mut seen_ids = HashSet::with_capacity(apps_64.len() + apps_32.len() + apps_cu.len());
-    for batch in [apps_64, apps_32, apps_cu] {
-        for app in batch {
-            if seen_ids.insert(app.id.clone()) {
-                apps.push(app);
+    let mut apps: Vec<InstalledApp> = Vec::new();
+    let mut ids = HashSet::new();
+    for mut app in apps_64.into_iter().chain(apps_32).chain(apps_cu).chain(apps_cu32) {
+        if !ids.insert(app.id.to_lowercase()) {
+            if apps.iter().any(|a| a.id.eq_ignore_ascii_case(&app.id)
+                && a.name == app.name && a.version == app.version
+                && a.install_location.eq_ignore_ascii_case(&app.install_location)
+                && a.uninstall_string.eq_ignore_ascii_case(&app.uninstall_string)) {
+                continue;
             }
+            app.id = app.registry_path.clone();
+            if !ids.insert(app.id.to_lowercase()) { continue; }
         }
+        apps.push(app);
     }
 
     apps.sort_by_key(|a| a.name.to_lowercase());
     apps
 }
 
+fn steam_game_dir(steamapps: &Path, install_dir: &str) -> Option<PathBuf> {
+    let mut parts = Path::new(install_dir).components();
+    let Some(std::path::Component::Normal(name)) = parts.next() else { return None };
+    if parts.next().is_some() { return None; }
+    let dir = steamapps.join("common").join(name);
+    crate::cache::valid_dir(&dir).then_some(dir)
+}
+
+pub fn scan_desktop_apps() -> Vec<InstalledApp> {
+    let mut apps = scan_win32_apps();
+    let steam = scan_steam_library_games(&apps);
+    apps.extend(steam);
+    let epic = scan_epic_games(&apps);
+    apps.extend(epic);
+    apps
+}
+
 pub fn scan_steam_library_games(existing_apps: &[InstalledApp]) -> Vec<InstalledApp> {
     let mut new_steam_apps = Vec::new();
     let existing_names: HashSet<String> = existing_apps.iter().map(|a| a.name.to_lowercase()).collect();
-    let existing_ids: HashSet<String> = existing_apps.iter().map(|a| a.id.to_lowercase()).collect();
+    let mut existing_ids: HashSet<String> = existing_apps.iter().map(|a| a.id.to_lowercase()).collect();
+    let mut locations: HashSet<String> = existing_apps.iter()
+        .map(|a| a.install_location.trim_end_matches(['/', '\\']).to_lowercase()).collect();
 
     let steam_path = get_steam_install_path().unwrap_or_default();
     let library_dirs = get_all_steam_library_folders();
@@ -785,12 +801,12 @@ pub fn scan_steam_library_games(existing_apps: &[InstalledApp]) -> Vec<Installed
                                 continue;
                             }
 
-                            let common_dir = steamapps.join("common").join(&installdir);
-                            let location_str = if common_dir.exists() {
-                                common_dir.to_string_lossy().to_string()
-                            } else {
-                                steamapps.to_string_lossy().to_string()
-                            };
+                            if !appid.bytes().all(|b| b.is_ascii_digit()) { continue; }
+                            let Some(common_dir) = steam_game_dir(&steamapps, &installdir) else { continue };
+                            let location_str = common_dir.to_string_lossy().to_string();
+                            if !locations.insert(location_str.to_lowercase()) || !existing_ids.insert(format!("steam_{appid}")) {
+                                continue;
+                            }
 
                             let icon = if common_dir.exists() {
                                 if let Ok(dir_entries) = std::fs::read_dir(&common_dir) {
@@ -836,7 +852,11 @@ pub fn scan_steam_library_games(existing_apps: &[InstalledApp]) -> Vec<Installed
 pub fn scan_epic_games(existing_apps: &[InstalledApp]) -> Vec<InstalledApp> {
     let mut epic_apps = Vec::new();
     let existing_names: HashSet<String> = existing_apps.iter().map(|a| a.name.to_lowercase()).collect();
-    let manifests_dir = Path::new(r"C:\ProgramData\Epic\EpicGamesLauncher\Data\Manifests");
+    let mut seen = HashSet::new();
+    let mut locations: HashSet<String> = existing_apps.iter()
+        .map(|a| a.install_location.trim_end_matches(['/', '\\']).to_lowercase()).collect();
+    let manifests_dir = std::env::var_os("ProgramData").map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData")).join(r"Epic\EpicGamesLauncher\Data\Manifests");
     if !manifests_dir.exists() {
         return epic_apps;
     }
@@ -852,7 +872,11 @@ pub fn scan_epic_games(existing_apps: &[InstalledApp]) -> Vec<InstalledApp> {
                         let size = val["InstallSize"].as_u64().unwrap_or(0);
                         let app_name = val["AppName"].as_str().unwrap_or_default().to_string();
 
-                        if !name.is_empty() && !existing_names.contains(&name.to_lowercase()) {
+                        if !name.is_empty() && !app_name.is_empty() && !existing_names.contains(&name.to_lowercase())
+                            && !val["bIsIncompleteInstall"].as_bool().unwrap_or(false)
+                            && crate::cache::valid_dir(Path::new(&loc)) && is_safe_app_dir(Path::new(&loc))
+                            && locations.insert(loc.trim_end_matches(['/', '\\']).to_lowercase())
+                            && seen.insert(app_name.to_lowercase()) {
                             epic_apps.push(InstalledApp {
                                 id: format!("epic_{}", app_name),
                                 name,
@@ -883,18 +907,8 @@ pub fn scan_epic_games(existing_apps: &[InstalledApp]) -> Vec<InstalledApp> {
 
 #[allow(dead_code)]
 pub fn scan_installed_apps() -> Vec<InstalledApp> {
-    let mut apps = scan_win32_apps();
-    let mut uwp_apps = scan_uwp_apps();
-    apps.append(&mut uwp_apps);
-
-    // Deep library discovery: Steam libraries on all drives (C:, D:, E: ...)
-    let mut steam_games = scan_steam_library_games(&apps);
-    apps.append(&mut steam_games);
-
-    // Deep library discovery: Epic Games manifests
-    let mut epic_games = scan_epic_games(&apps);
-    apps.append(&mut epic_games);
-
+    let mut apps = scan_desktop_apps();
+    apps.extend(scan_uwp_apps());
     apps.sort_by_key(|a| a.name.to_lowercase());
     apps
 }
@@ -2147,105 +2161,75 @@ pub fn get_app_drive_letter(app: &InstalledApp) -> char {
 // --- GPU & DirectX Shader Cache Management ---
 
 pub fn count_dir_files_and_size(dir: &Path) -> (usize, u64) {
-    let mut count = 0;
-    let mut total_size = 0;
-    if let Ok(entries) = std::fs::read_dir(dir) {
-        for entry in entries.flatten() {
-            let p = entry.path();
-            if p.is_file() {
-                count += 1;
-                total_size += entry.metadata().map(|m| m.len()).unwrap_or(0);
-            } else if p.is_dir() {
-                let (sub_count, sub_size) = count_dir_files_and_size(&p);
-                count += sub_count;
-                total_size += sub_size;
-            }
-        }
+    crate::cache::inspect(dir)
+}
+
+impl ShaderCacheLocation {
+    pub fn is_directx(&self) -> bool {
+        matches!(self.id.as_str(), "dx_d3d" | "dx_directx" | "nvidia_dxcache" | "amd_dxcache" | "amd_dxc")
     }
-    (count, total_size)
 }
 
 pub fn scan_shader_caches() -> Vec<ShaderCacheLocation> {
-    let mut locations = Vec::new();
-    let local = std::env::var("LOCALAPPDATA").unwrap_or_default();
-    let appdata = std::env::var("APPDATA").unwrap_or_default();
+    let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_default();
+    let roaming = std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_default();
+    shader_locations(&local, &roaming)
+}
 
+pub(crate) fn shader_locations(local: &Path, roaming: &Path) -> Vec<ShaderCacheLocation> {
     let targets = [
-        ("nvidia_dxcache", "NVIDIA DirectX Shader Cache (DXCache)", "NVIDIA", format!(r"{}\NVIDIA\DXCache", local)),
-        ("nvidia_glcache", "NVIDIA OpenGL Cache (GLCache)", "NVIDIA", format!(r"{}\NVIDIA\GLCache", local)),
-        ("nvidia_compute", "NVIDIA Compute Cache", "NVIDIA", format!(r"{}\NVIDIA\ComputeCache", appdata)),
-        ("dx_d3d", "DirectX D3D Shader Cache", "DirectX", format!(r"{}\D3DSCache", local)),
-        ("dx_directx", "DirectX Shader Cache", "DirectX", format!(r"{}\DirectXShaderCache", local)),
-        ("amd_dxcache", "AMD Radeon DirectX Cache", "AMD", format!(r"{}\AMD\DxCache", local)),
-        ("amd_glcache", "AMD Radeon OpenGL Cache", "AMD", format!(r"{}\AMD\GLCache", local)),
+        ("nvidia_dxcache", "NVIDIA DirectX Shader Cache (DXCache)", "NVIDIA", local.join(r"NVIDIA\DXCache")),
+        ("nvidia_glcache", "NVIDIA OpenGL Cache (GLCache)", "NVIDIA", local.join(r"NVIDIA\GLCache")),
+        ("nvidia_compute", "NVIDIA Compute Cache", "NVIDIA", roaming.join(r"NVIDIA\ComputeCache")),
+        ("dx_d3d", "DirectX D3D Shader Cache", "DirectX", local.join("D3DSCache")),
+        ("dx_directx", "DirectX Shader Cache", "DirectX", local.join("DirectXShaderCache")),
+        ("amd_dxcache", "AMD Radeon DirectX Cache", "AMD", local.join(r"AMD\DxCache")),
+        ("amd_dxc", "AMD Radeon DirectX (DxcCache)", "AMD", local.join(r"AMD\DxcCache")),
+        ("amd_vk", "AMD Radeon Vulkan Cache", "AMD", local.join(r"AMD\VkCache")),
+        ("amd_glcache", "AMD Radeon OpenGL Cache", "AMD", local.join(r"AMD\GLCache")),
     ];
-
-    for (id, name, vendor, p_str) in targets {
-        let p = Path::new(&p_str);
-        if p.exists() && p.is_dir() {
-            let (count, size) = count_dir_files_and_size(p);
-            if count > 0 || size > 0 {
-                locations.push(ShaderCacheLocation {
-                    id: id.to_string(),
-                    name: name.to_string(),
-                    vendor: vendor.to_string(),
-                    path: p_str,
-                    file_count: count,
-                    size_bytes: size,
-                    selected: true,
-                });
-            }
-        }
-    }
-
-    locations
+    targets.into_iter().filter_map(|(id, name, vendor, path)| {
+        let path = path.to_str()?;
+        let (file_count, size_bytes) = crate::cache::inspect(Path::new(path));
+        (file_count > 0).then(|| ShaderCacheLocation {
+            id: id.into(), name: name.into(), vendor: vendor.into(),
+            path: path.into(), file_count, size_bytes, selected: id != "nvidia_compute",
+        })
+    }).collect()
 }
 
 pub fn delete_dir_contents_safe(dir: &Path, deleted_files: &mut usize, deleted_bytes: &mut u64) {
-    if let Ok(entries) = std::fs::read_dir(dir) {
-        for entry in entries.flatten() {
-            let p = entry.path();
-            // Use symlink_metadata so NTFS junctions / symlinks are never traversed into external targets
-            if let Ok(meta) = std::fs::symlink_metadata(&p) {
-                if meta.file_type().is_symlink() {
-                    if std::fs::remove_dir(&p).is_ok() || std::fs::remove_file(&p).is_ok() {
-                        *deleted_files += 1;
-                    }
-                    continue;
-                }
-                let mut perms = meta.permissions();
-                if perms.readonly() {
-                    #[allow(clippy::permissions_set_readonly_false)]
-                    perms.set_readonly(false);
-                    let _ = std::fs::set_permissions(&p, perms);
-                }
-                if meta.is_file() {
-                    let sz = meta.len();
-                    if std::fs::remove_file(&p).is_ok() {
-                        *deleted_files += 1;
-                        *deleted_bytes += sz;
-                    }
-                } else if meta.is_dir() {
-                    delete_dir_contents_safe(&p, deleted_files, deleted_bytes);
-                    let _ = std::fs::remove_dir(&p);
-                }
-            }
-        }
-    }
+    let stats = crate::cache::clean(dir);
+    *deleted_files += stats.files;
+    *deleted_bytes += stats.bytes;
 }
 
-pub fn clear_shader_cache_targets(targets: &[ShaderCacheLocation]) -> (usize, u64) {
-    let mut total_files = 0;
-    let mut total_bytes = 0;
-    for loc in targets {
-        if loc.selected {
-            let p = Path::new(&loc.path);
-            if p.exists() && p.is_dir() {
-                delete_dir_contents_safe(p, &mut total_files, &mut total_bytes);
-            }
+pub struct ShaderResult {
+    pub locations: Vec<ShaderCacheLocation>,
+    pub cleaned: Option<crate::cache::Stats>,
+}
+
+pub fn clear_shader_cache_targets(targets: &[ShaderCacheLocation]) -> crate::cache::Stats {
+    let mut total = crate::cache::Stats::default();
+    for loc in targets.iter().filter(|loc| loc.selected) {
+        total.add(crate::cache::clean(Path::new(&loc.path)));
+    }
+    total
+}
+
+pub fn refresh_shaders(previous: &[ShaderCacheLocation], clean: bool) -> ShaderResult {
+    let cleaned = clean.then(|| clear_shader_cache_targets(previous));
+    let mut locations = scan_shader_caches();
+    preserve_shader_selection(previous, &mut locations);
+    ShaderResult { locations, cleaned }
+}
+
+fn preserve_shader_selection(previous: &[ShaderCacheLocation], locations: &mut [ShaderCacheLocation]) {
+    if !previous.is_empty() {
+        for loc in locations {
+            loc.selected = previous.iter().any(|old| old.selected && old.path == loc.path);
         }
     }
-    (total_files, total_bytes)
 }
 
 // ============================================================================
@@ -2422,6 +2406,14 @@ pub fn scan_portable_apps(custom_folders: &[String], installed_apps: &[Installed
             search_dirs.push(downloads);
         }
     }
+    // Redirected user folders may differ from USERPROFILE (for example OneDrive).
+    if let Ok(shell) = RegKey::predef(HKEY_CURRENT_USER)
+        .open_subkey(r"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders") {
+        for value in ["Desktop", "{374DE290-123F-4565-9164-39C4925E467B}"] {
+            let path = PathBuf::from(expand_env_vars(&get_string_value(&shell, value)));
+            if path.is_absolute() && !search_dirs.contains(&path) {search_dirs.push(path);}
+        }
+    }
     // Standard Portable locations
     for cand in [r"C:\Portable", r"C:\PortableApps", r"D:\Portable", r"D:\PortableApps", r"D:\Soft"] {
         let p = PathBuf::from(cand);
@@ -2461,7 +2453,7 @@ fn scan_portable_dir(
     seen_exes: &mut HashSet<String>,
     found: &mut Vec<PortableApp>,
 ) {
-    if depth > 3 {
+    if depth > 3 || !crate::cache::valid_dir(dir) {
         return;
     }
     let dir_lower = dir.to_string_lossy().to_lowercase();
@@ -2472,12 +2464,14 @@ fn scan_portable_dir(
     if let Ok(entries) = std::fs::read_dir(dir) {
         for entry in entries.flatten() {
             let p = entry.path();
+            if !entry.metadata().is_ok_and(|m| crate::cache::ordinary(&m)) {continue;}
             if p.is_dir() {
+                if known_dirs.contains(&p.to_string_lossy().to_lowercase()) {continue;}
                 let mut folder_exes = Vec::new();
                 if let Ok(sub_entries) = std::fs::read_dir(&p) {
                     for sub in sub_entries.flatten() {
                         let sub_p = sub.path();
-                        if sub_p.is_file() {
+                        if sub.metadata().is_ok_and(|m| m.is_file() && crate::cache::ordinary(&m)) {
                             if let Some(ext) = sub_p.extension() {
                                 if ext.eq_ignore_ascii_case("exe") {
                                     let fname = sub_p.file_name().unwrap_or_default().to_string_lossy().to_lowercase();
@@ -2491,6 +2485,10 @@ fn scan_portable_dir(
                 }
 
                 if !folder_exes.is_empty() {
+                    folder_exes.sort_by_cached_key(|exe| {
+                        let same = exe.file_stem().zip(p.file_name()).is_some_and(|(a,b)| a.eq_ignore_ascii_case(b));
+                        (!same, exe.to_string_lossy().to_lowercase())
+                    });
                     let primary_exe = folder_exes[0].clone();
                     let exe_str = primary_exe.to_string_lossy().to_string();
                     let exe_lower = exe_str.to_lowercase();
@@ -2570,20 +2568,23 @@ fn scan_portable_dir(
 
 pub fn delete_portable_app(app: &PortableApp) -> Result<u64, String> {
     let p = Path::new(&app.folder_path);
-    if !p.exists() {
-        return Err("Файл или папка не существует".to_string());
+    let exe = Path::new(&app.exe_path);
+    if !exe.parent().is_some_and(crate::cache::valid_dir)
+        || !std::fs::symlink_metadata(exe).is_ok_and(|m| m.is_file() && crate::cache::ordinary(&m))
+    {
+        return Err("Путь к программе изменился или недоступен".into());
     }
-    let mut files_del = 0;
-    let mut bytes_del = 0;
-    if p.is_dir() {
-        delete_dir_contents_safe(p, &mut files_del, &mut bytes_del);
-        std::fs::remove_dir_all(p).map_err(|e| e.to_string())?;
-        Ok(bytes_del)
-    } else {
-        let sz = p.metadata().map(|m| m.len()).unwrap_or(0);
-        std::fs::remove_file(p).map_err(|e| e.to_string())?;
-        Ok(sz)
+    if p == exe {
+        let size = exe.metadata().map_err(|e| e.to_string())?.len();
+        std::fs::remove_file(exe).map_err(|e| e.to_string())?;
+        return Ok(size);
     }
+    if exe.parent() != Some(p) || !crate::cache::valid_dir(p) {
+        return Err("Недопустимый каталог программы".into());
+    }
+    let stats = crate::cache::clean(p);
+    std::fs::remove_dir(p).map_err(|e| e.to_string())?;
+    Ok(stats.bytes)
 }
 
 // ============================================================================
@@ -2630,7 +2631,7 @@ pub fn detect_runtime_duplicates(installed_apps: &[InstalledApp]) -> Vec<Runtime
 
             vc_items.push(RuntimeItem {
                 family: "Microsoft Visual C++".to_string(),
-                version: version.to_string(),
+                version: app.version.clone(),
                 arch: arch.to_string(),
                 display_name: app.name.clone(),
                 app_id: app.id.clone(),
@@ -2681,9 +2682,13 @@ pub fn detect_runtime_duplicates(installed_apps: &[InstalledApp]) -> Vec<Runtime
         if items.is_empty() {
             return None;
         }
-        let mut key_counts: std::collections::HashMap<(String, String), usize> = std::collections::HashMap::new();
+        let mut key_counts = std::collections::HashMap::new();
         for it in &items {
-            *key_counts.entry((it.version.clone(), it.arch.clone())).or_insert(0) += 1;
+            if it.version.trim().is_empty() || it.version == "Не указана" {
+                continue;
+            }
+            let key = (it.display_name.trim().to_lowercase(), it.version.trim(), &it.arch);
+            *key_counts.entry(key).or_insert(0usize) += 1;
         }
         let dup_count = key_counts.values().filter(|&&c| c > 1).sum::<usize>();
         let has_dep = items.iter().any(|i| i.is_deprecated);
@@ -4507,11 +4512,47 @@ Antigravity 2.19.1                                           Google.Antigravity 
     }
 
     #[test]
+    fn shader_cleanup_respects_selection_and_refresh() {
+        let root = crate::cache::tests::Fixture::new();
+        for name in [r"AMD\VkCache", r"AMD\DxcCache", "D3DSCache", "unrelated"] {
+            let dir = root.0.join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("data"), b"abc").unwrap();
+        }
+        let scan = || shader_locations(&root.0, Path::new(""));
+        let mut before = scan();
+        assert_eq!(before.len(), 3);
+        assert_eq!(before.iter().filter(|loc| loc.is_directx()).count(), 2);
+        assert!(!before.iter().find(|loc| loc.id == "amd_vk").unwrap().is_directx());
+        for loc in &mut before {
+            loc.selected = loc.id == "dx_d3d";
+        }
+        let stats = clear_shader_cache_targets(&before);
+        assert_eq!((stats.files, stats.bytes, stats.skipped), (1, 3, 0));
+        let mut after = scan();
+        preserve_shader_selection(&before, &mut after);
+        assert_eq!(after.len(), 2);
+        assert!(after.iter().all(|loc| !loc.selected));
+        assert!(root.0.join("unrelated/data").exists());
+    }
+
+    #[test]
     fn test_scan_shader_caches() {
         let caches = scan_shader_caches();
         println!("Found {} shader cache locations", caches.len());
         for c in &caches {
             println!("Cache [{}]: {} ({} files, {:.2} MB) at {}", c.vendor, c.name, c.file_count, c.size_bytes as f64 / (1024.0 * 1024.0), c.path);
+        }
+    }
+
+    #[test]
+    fn library_manifest_requires_an_existing_game_subdirectory() {
+        let root = crate::cache::tests::Fixture::new();
+        let game = root.0.join("common").join("Example Game");
+        std::fs::create_dir_all(&game).unwrap();
+        assert_eq!(steam_game_dir(&root.0,"Example Game"),Some(game));
+        for invalid in ["", "..", r"..\other", "Missing", r"C:\Windows"] {
+            assert!(steam_game_dir(&root.0,invalid).is_none());
         }
     }
 
@@ -4607,8 +4648,33 @@ Antigravity 2.19.1                                           Google.Antigravity 
         assert!(!groups.is_empty(), "Should group runtimes");
         let vc_group = groups.iter().find(|g| g.family_name.contains("Visual C++")).expect("Must find VC++ group");
         assert_eq!(vc_group.items.len(), 3);
-        assert!(vc_group.duplicate_count >= 2, "Must detect 2010 x64 duplicate");
+        assert_eq!(vc_group.duplicate_count, 0, "Different builds can coexist");
+        let mut same = mock_apps[0].clone();
+        same.id = "another_record".into();
+        let mut component = same.clone();
+        component.name.push_str(" Additional Runtime");
+        let groups = detect_runtime_duplicates(&[mock_apps[0].clone(), same, component]);
+        assert_eq!(groups[0].duplicate_count, 2);
         assert!(vc_group.has_deprecated, "Must flag VC++ 2005 as deprecated/EOL");
+    }
+
+    #[test]
+    fn portable_file_does_not_remove_siblings_or_replacement_directory() {
+        let root = crate::cache::tests::Fixture::new();
+        let exe = root.0.join("tool.exe");
+        let keep = root.0.join("keep.txt");
+        std::fs::write(&exe, b"exe").unwrap();
+        std::fs::write(&keep, b"keep").unwrap();
+        let app = PortableApp {
+            name: "tool".into(), exe_path: exe.to_string_lossy().into(),
+            folder_path: exe.to_string_lossy().into(), size_bytes: 3,
+            file_count: 1, modified_date: String::new(), selected: true,
+        };
+        assert_eq!(delete_portable_app(&app).unwrap(), 3);
+        assert!(keep.exists());
+        std::fs::create_dir(&exe).unwrap();
+        assert!(delete_portable_app(&app).is_err());
+        assert!(exe.exists());
     }
 
     #[test]
@@ -4794,44 +4860,6 @@ pub fn get_known_apps_path() -> std::path::PathBuf {
         return base.join("known_apps.json");
     }
     std::path::PathBuf::from("known_apps.json")
-}
-
-pub fn load_known_apps() -> (HashSet<String>, bool) {
-    let p = get_known_apps_path();
-    if let Ok(content) = std::fs::read_to_string(&p) {
-        if let Ok(set) = serde_json::from_str::<HashSet<String>>(&content) {
-            return (set, true);
-        }
-    }
-    (HashSet::new(), false)
-}
-
-pub fn save_known_apps(apps: &[InstalledApp]) {
-    let p = get_known_apps_path();
-    let mut set: HashSet<String> = HashSet::new();
-    for a in apps {
-        set.insert(a.name.clone());
-        set.insert(a.id.clone());
-    }
-    if let Ok(content) = serde_json::to_string_pretty(&set) {
-        let _ = std::fs::write(&p, content);
-    }
-}
-
-pub fn apply_known_apps(apps: &mut [InstalledApp]) -> usize {
-    let (known_set, exists) = load_known_apps();
-    if !exists {
-        save_known_apps(apps);
-        return 0;
-    }
-    let mut new_count = 0;
-    for app in apps.iter_mut() {
-        if !known_set.contains(&app.name) && !known_set.contains(&app.id) {
-            app.is_new = true;
-            new_count += 1;
-        }
-    }
-    new_count
 }
 
 // --- Realtime Streaming Leftovers Scanner & Cleaner ---
